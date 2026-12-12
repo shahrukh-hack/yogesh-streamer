@@ -63,7 +63,7 @@
             android:layout_height="48dp"
             android:layout_marginStart="24dp"
             android:layout_marginEnd="24dp"
-            android:layout_marginBottom="16dp"
+            android:layout_marginBottom="8dp"
             android:background="@drawable/search_background">
 
             <androidx.appcompat.widget.SearchView
@@ -75,6 +75,22 @@
                 app:iconifiedByDefault="false"
                 app:queryHint="Search YouTube videos, songs, trailers..." />
         </FrameLayout>
+
+        <!-- Live TV Search Auto-Suggestions -->
+        <androidx.recyclerview.widget.RecyclerView
+            android:id="@+id/youtube_suggestions_recycler"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="24dp"
+            android:layout_marginEnd="24dp"
+            android:layout_marginBottom="12dp"
+            android:background="@drawable/search_background"
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp"
+            android:nestedScrollingEnabled="false"
+            android:visibility="gone"
+            app:layoutManager="androidx.recyclerview.widget.LinearLayoutManager"
+            tools:listitem="@layout/item_youtube_suggestion" />
 
         <!-- YouTube TV Category Filter Chips -->
         <HorizontalScrollView

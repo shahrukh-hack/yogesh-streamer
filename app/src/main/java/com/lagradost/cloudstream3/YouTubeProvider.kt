@@ -6,10 +6,50 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.utils.AppUtils.parseJson
+import org.json.JSONArray
+import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.parser.Parser
+import java.net.URLEncoder
 
 class YouTubeProvider : MainAPI() {
+    companion object {
+        private const val DESKTOP_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
+        /**
+         * Fetches live YouTube search autocomplete suggestions from Google's official suggest endpoint.
+         */
+        suspend fun fetchSuggestions(query: String, limit: Int = 6): List<String> {
+            val trimmed = query.trim()
+            if (trimmed.isEmpty()) return emptyList()
+            return try {
+                val encoded = URLEncoder.encode(trimmed, "UTF-8")
+                val url = "https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q=$encoded"
+                val text = app.get(
+                    url,
+                    headers = mapOf(
+                        "User-Agent" to DESKTOP_USER_AGENT,
+                        "Accept-Language" to "en-US,en;q=0.9"
+                    ),
+                    timeout = 4
+                ).text
+                val root = JSONArray(text)
+                val suggestions = root.optJSONArray(1) ?: return emptyList()
+                val result = ArrayList<String>(minOf(limit, suggestions.length()))
+                for (i in 0 until suggestions.length()) {
+                    val item = suggestions.optString(i).trim()
+                    if (item.isNotEmpty() && !result.contains(item)) {
+                        result.add(item)
+                        if (result.size >= limit) break
+                    }
+                }
+                result
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+    }
     override var name = "YouTube"
     override var mainUrl = "https://www.youtube.com"
     override val hasMainPage = true
@@ -60,41 +100,116 @@ class YouTubeProvider : MainAPI() {
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val cleanQuery = query.trim().replace(" ", "+")
-        val searchUrl = "https://www.youtube.com/results?search_query=$cleanQuery"
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val encodedQuery = URLEncoder.encode(trimmed, "UTF-8")
+        val searchUrl = "https://www.youtube.com/results?search_query=$encodedQuery"
         return try {
             val response = app.get(
                 searchUrl,
                 headers = mapOf(
-                    "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                    "Accept-Language" to "en-US,en;q=0.9"
+                    "User-Agent" to DESKTOP_USER_AGENT,
+                    "Accept-Language" to "en-US,en;q=0.9",
+                    "Cookie" to "CONSENT=YES+cb"
                 ),
                 timeout = 15
             ).text
-            val regex = Regex(""""videoId":"([a-zA-Z0-9_-]{11})".*?"title":\{"runs":\[\{"text":"([^"]+)"""")
-            val matches = regex.findAll(response).take(20).toList()
+
             val results = mutableListOf<SearchResponse>()
             val seenIds = mutableSetOf<String>()
-            for (match in matches) {
-                val videoId = match.groupValues[1]
-                val title = match.groupValues[2]
-                if (seenIds.add(videoId)) {
-                    results.add(
-                        newMovieSearchResponse(
-                            name = title,
-                            url = "https://www.youtube.com/watch?v=$videoId",
-                            type = TvType.Movie
-                        ) {
-                            this.posterUrl = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
-                        }
-                    )
+
+            // Parse YouTube's structured ytInitialData JSON so every videoId matches its exact title & thumbnail
+            val initialDataJson = extractYtInitialData(response)
+            if (initialDataJson != null) {
+                try {
+                    val root = JSONObject(initialDataJson)
+                    collectVideoRenderers(root, results, seenIds, maxResults = 30)
+                } catch (e: Exception) {
+                    logError(e)
                 }
             }
+
             results
         } catch (e: Exception) {
             logError(e)
             emptyList()
         }
+    }
+
+    private fun extractYtInitialData(html: String): String? {
+        val markers = listOf(
+            "var ytInitialData = ",
+            "window[\"ytInitialData\"] = ",
+            "ytInitialData = "
+        )
+        for (marker in markers) {
+            val startIdx = html.indexOf(marker)
+            if (startIdx == -1) continue
+            val jsonStart = startIdx + marker.length
+            val scriptEnd = html.indexOf(";</script>", jsonStart)
+            if (scriptEnd > jsonStart) {
+                return html.substring(jsonStart, scriptEnd).trim()
+            }
+        }
+        return null
+    }
+
+    private fun collectVideoRenderers(
+        node: Any?,
+        results: MutableList<SearchResponse>,
+        seenIds: MutableSet<String>,
+        maxResults: Int
+    ) {
+        if (results.size >= maxResults || node == null) return
+        when (node) {
+            is JSONObject -> {
+                val vr = node.optJSONObject("videoRenderer")
+                if (vr != null) {
+                    val videoId = vr.optString("videoId").trim()
+                    val title = extractRunsText(vr.optJSONObject("title"))
+                    if (videoId.length == 11 && title.isNotEmpty() && seenIds.add(videoId)) {
+                        results.add(
+                            newMovieSearchResponse(
+                                name = title,
+                                url = "https://www.youtube.com/watch?v=$videoId",
+                                type = TvType.Movie
+                            ) {
+                                this.posterUrl = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+                            }
+                        )
+                    }
+                    return
+                }
+                val keys = node.keys()
+                while (keys.hasNext() && results.size < maxResults) {
+                    val key = keys.next()
+                    // Skip ad/promo/sidebar sections so only real search results are returned
+                    if (key == "adSlotRenderer" || key == "promotedSparklesWebRenderer" || key == "secondaryContents") {
+                        continue
+                    }
+                    collectVideoRenderers(node.opt(key), results, seenIds, maxResults)
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    if (results.size >= maxResults) break
+                    collectVideoRenderers(node.opt(i), results, seenIds, maxResults)
+                }
+            }
+        }
+    }
+
+    private fun extractRunsText(obj: JSONObject?): String {
+        if (obj == null) return ""
+        val simple = obj.optString("simpleText").trim()
+        if (simple.isNotEmpty()) return simple
+        val runs = obj.optJSONArray("runs") ?: return ""
+        val sb = StringBuilder()
+        for (i in 0 until runs.length()) {
+            val text = runs.optJSONObject(i)?.optString("text") ?: continue
+            sb.append(text)
+        }
+        return sb.toString().trim()
     }
 
     override suspend fun load(url: String): LoadResponse {

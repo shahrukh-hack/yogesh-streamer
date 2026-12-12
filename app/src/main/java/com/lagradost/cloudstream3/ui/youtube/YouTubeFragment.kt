@@ -6,11 +6,13 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.TextView
 import android.widget.Toast
 import androidx.core.view.isVisible
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import androidx.appcompat.widget.SearchView
+import androidx.recyclerview.widget.RecyclerView
 import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
@@ -27,11 +29,12 @@ import com.lagradost.cloudstream3.ui.home.ParentItemAdapter
 import com.lagradost.cloudstream3.ui.result.START_ACTION_RESUME_LATEST
 import com.lagradost.cloudstream3.ui.search.SEARCH_ACTION_LOAD
 import com.lagradost.cloudstream3.ui.search.SearchClickCallback
-import com.lagradost.cloudstream3.ui.search.SearchHelper
 import com.lagradost.cloudstream3.ui.settings.Globals.TV
 import com.lagradost.cloudstream3.ui.settings.Globals.isLayout
 import com.lagradost.cloudstream3.utils.AppContextUtils
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.CopyOnWriteArrayList
@@ -46,6 +49,40 @@ class YouTubeFragment : Fragment() {
 
     private var binding: FragmentYoutubeBinding? = null
     private var tubeAdapter: ParentItemAdapter? = null
+    private var suggestionAdapter: YouTubeSuggestionAdapter? = null
+    private var suggestionJob: Job? = null
+    private var searchJob: Job? = null
+    private var suppressSuggestionsOnce: Boolean = false
+
+    private class YouTubeSuggestionAdapter(
+        private val onSelect: (String) -> Unit
+    ) : RecyclerView.Adapter<YouTubeSuggestionAdapter.ViewHolder>() {
+        private val items = mutableListOf<String>()
+
+        fun submitSuggestions(newItems: List<String>) {
+            items.clear()
+            items.addAll(newItems)
+            notifyDataSetChanged()
+        }
+
+        class ViewHolder(view: View) : RecyclerView.ViewHolder(view) {
+            val text: TextView = view.findViewById(R.id.suggestion_text)
+        }
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder {
+            val view = LayoutInflater.from(parent.context)
+                .inflate(R.layout.item_youtube_suggestion, parent, false)
+            return ViewHolder(view)
+        }
+
+        override fun onBindViewHolder(holder: ViewHolder, position: Int) {
+            val suggestion = items[position]
+            holder.text.text = suggestion
+            holder.itemView.setOnClickListener { onSelect(suggestion) }
+        }
+
+        override fun getItemCount(): Int = items.size
+    }
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -78,17 +115,27 @@ class YouTubeFragment : Fragment() {
             itemAnimator = null
         }
 
-        binding?.youtubeRefreshBtt?.setOnClickListener {
-            if (cachedYouTubeRows.isNotEmpty()) {
-            tubeAdapter?.submitList(ArrayList(cachedYouTubeRows))
-            binding?.youtubeLoading?.isVisible = false
-            binding?.youtubeEmptyState?.isVisible = false
-            if (System.currentTimeMillis() - lastFetchTimestamp > CACHE_EXPIRY_MS) {
-                loadYouTubeContent(forceRefresh = false)
-            }
-        } else {
-            loadYouTubeContent(forceRefresh = true)
+        suggestionAdapter = YouTubeSuggestionAdapter { suggestion ->
+            suppressSuggestionsOnce = true
+            hideSuggestions()
+            binding?.youtubeChipGroup?.clearCheck()
+            binding?.youtubeSearchView?.setQuery(suggestion, false)
+            binding?.youtubeSearchView?.clearFocus()
+            searchYouTube(suggestion)
         }
+
+        binding?.youtubeSuggestionsRecycler?.apply {
+            adapter = suggestionAdapter
+            itemAnimator = null
+        }
+
+        binding?.youtubeRefreshBtt?.setOnClickListener {
+            suppressSuggestionsOnce = true
+            hideSuggestions()
+            binding?.youtubeSearchView?.setQuery("", false)
+            binding?.youtubeSearchView?.clearFocus()
+            binding?.chipYtAll?.isChecked = true
+            loadYouTubeContent(forceRefresh = true)
         }
 
         binding?.smarttubeAppLaunchBtt?.setOnClickListener {
@@ -97,6 +144,8 @@ class YouTubeFragment : Fragment() {
 
         binding?.youtubeSearchView?.setOnQueryTextListener(object : SearchView.OnQueryTextListener {
             override fun onQueryTextSubmit(query: String?): Boolean {
+                suggestionJob?.cancel()
+                hideSuggestions()
                 if (!query.isNullOrBlank()) {
                     binding?.youtubeChipGroup?.clearCheck()
                     searchYouTube(query.trim())
@@ -106,9 +155,32 @@ class YouTubeFragment : Fragment() {
             }
 
             override fun onQueryTextChange(newText: String?): Boolean {
-                if (newText.isNullOrBlank()) {
+                if (suppressSuggestionsOnce) {
+                    suppressSuggestionsOnce = false
+                    return true
+                }
+                suggestionJob?.cancel()
+                val trimmed = newText?.trim().orEmpty()
+                if (trimmed.isEmpty()) {
+                    hideSuggestions()
                     binding?.chipYtAll?.isChecked = true
-                    loadYouTubeContent()
+                    showCachedOrLoadHome()
+                } else if (trimmed.length >= 2) {
+                    suggestionJob = viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+                        delay(220L)
+                        val suggestions = YouTubeProvider.fetchSuggestions(trimmed, limit = 6)
+                        withContext(Dispatchers.Main) {
+                            val currentText = binding?.youtubeSearchView?.query?.toString()?.trim().orEmpty()
+                            if (currentText == trimmed && suggestions.isNotEmpty()) {
+                                suggestionAdapter?.submitSuggestions(suggestions)
+                                binding?.youtubeSuggestionsRecycler?.isVisible = true
+                            } else {
+                                hideSuggestions()
+                            }
+                        }
+                    }
+                } else {
+                    hideSuggestions()
                 }
                 return true
             }
@@ -116,9 +188,11 @@ class YouTubeFragment : Fragment() {
 
         // Category Filter Chips
         binding?.chipYtAll?.setOnClickListener {
+            suppressSuggestionsOnce = true
+            hideSuggestions()
             binding?.youtubeSearchView?.setQuery("", false)
             binding?.youtubeSearchView?.clearFocus()
-            loadYouTubeContent()
+            showCachedOrLoadHome()
         }
         binding?.chipYtMusic?.setOnClickListener {
             searchWithChip("Bollywood Hit Songs")
@@ -142,13 +216,42 @@ class YouTubeFragment : Fragment() {
             searchWithChip("Hindi Standup Comedy")
         }
 
-        loadYouTubeContent()
+        showCachedOrLoadHome()
+    }
+
+    private fun hideSuggestions() {
+        suggestionAdapter?.submitSuggestions(emptyList())
+        binding?.youtubeSuggestionsRecycler?.isVisible = false
+    }
+
+    private fun showCachedOrLoadHome() {
+        if (cachedYouTubeRows.isNotEmpty()) {
+            tubeAdapter?.submitList(ArrayList(cachedYouTubeRows))
+            binding?.youtubeLoading?.isVisible = false
+            binding?.youtubeEmptyState?.isVisible = false
+            if (System.currentTimeMillis() - lastFetchTimestamp > CACHE_EXPIRY_MS) {
+                loadYouTubeContent(forceRefresh = false)
+            }
+        } else {
+            loadYouTubeContent(forceRefresh = true)
+        }
     }
 
     private fun searchWithChip(query: String) {
+        suggestionJob?.cancel()
+        suppressSuggestionsOnce = true
+        hideSuggestions()
         binding?.youtubeSearchView?.setQuery(query, false)
         binding?.youtubeSearchView?.clearFocus()
         searchYouTube(query)
+    }
+
+    private fun getNativeYouTubeProvider(): YouTubeProvider {
+        return APIHolder.allProviders.firstOrNull { it is YouTubeProvider } as? YouTubeProvider
+            ?: YouTubeProvider().also {
+                APIHolder.allProviders.add(it)
+                APIHolder.addPluginMapping(it)
+            }
     }
 
     private fun launchSmartTubeApp() {
@@ -180,21 +283,17 @@ class YouTubeFragment : Fragment() {
 
         lifecycleScope.launch(Dispatchers.IO) {
             try {
+                val nativeProvider = getNativeYouTubeProvider()
                 val ytProvider = APIHolder.allProviders.firstOrNull {
                     it.name.contains("SmartTube", ignoreCase = true)
-                } ?: APIHolder.allProviders.firstOrNull {
-                    it is YouTubeProvider
-                } ?: YouTubeProvider().also {
-                    APIHolder.allProviders.add(it)
-                    APIHolder.addPluginMapping(it)
-                }
+                } ?: nativeProvider
 
                 val rows = mutableListOf<ExpandableHomepageList>()
 
                 val lastSearch = getKey<String>(YOUTUBE_LAST_SEARCH_KEY)
                 if (!lastSearch.isNullOrBlank()) {
                     try {
-                        val suggestedResults = ytProvider.search(lastSearch).orEmpty()
+                        val suggestedResults = nativeProvider.search(lastSearch).take(15)
                         if (suggestedResults.isNotEmpty()) {
                             rows.add(
                                 ExpandableHomepageList(
@@ -236,57 +335,6 @@ class YouTubeFragment : Fragment() {
                     else -> Unit
                 }
 
-                withContext(Dispatchers.Main) {
-                    binding?.youtubeLoading?.isVisible = false
-                    binding?.chipYtAll?.isChecked = true
-                    if (rows.isEmpty()) {
-                        binding?.youtubeEmptyState?.isVisible = true
-                    } else {
-                        binding?.youtubeEmptyState?.isVisible = false
-                        tubeAdapter?.submitList(rows)
-                    }
-                }
-            } catch (e: Exception) {
-                logError(e)
-                withContext(Dispatchers.Main) {
-                    binding?.youtubeLoading?.isVisible = false
-                    binding?.youtubeEmptyState?.isVisible = true
-                }
-            }
-        }
-    }
-
-    private fun searchYouTube(query: String) {
-        setKey(YOUTUBE_LAST_SEARCH_KEY, query)
-        binding?.youtubeLoading?.isVisible = true
-        binding?.youtubeEmptyState?.isVisible = false
-
-        lifecycleScope.launch(Dispatchers.IO) {
-            try {
-                val ytProvider = APIHolder.allProviders.firstOrNull {
-                    it.name.contains("SmartTube", ignoreCase = true)
-                } ?: APIHolder.allProviders.firstOrNull {
-                    it is YouTubeProvider
-                } ?: YouTubeProvider().also {
-                    APIHolder.allProviders.add(it)
-                    APIHolder.addPluginMapping(it)
-                }
-
-                val results = ytProvider.search(query).orEmpty()
-                val rows = if (results.isNotEmpty()) {
-                    listOf(
-                        ExpandableHomepageList(
-                            HomePageList(
-                                name = "Search Results for \"$query\"",
-                                list = CopyOnWriteArrayList(results),
-                                isHorizontalImages = true
-                            ),
-                            currentPage = 1,
-                            hasNext = false
-                        )
-                    )
-                } else emptyList()
-
                 if (rows.isNotEmpty()) {
                     cachedYouTubeRows.clear()
                     cachedYouTubeRows.addAll(rows)
@@ -295,11 +343,73 @@ class YouTubeFragment : Fragment() {
 
                 withContext(Dispatchers.Main) {
                     binding?.youtubeLoading?.isVisible = false
+                    binding?.chipYtAll?.isChecked = true
                     if (rows.isEmpty() && cachedYouTubeRows.isEmpty()) {
                         binding?.youtubeEmptyState?.isVisible = true
                     } else {
                         binding?.youtubeEmptyState?.isVisible = false
                         tubeAdapter?.submitList(ArrayList(if (rows.isNotEmpty()) rows else cachedYouTubeRows))
+                    }
+                }
+            } catch (e: Exception) {
+                logError(e)
+                withContext(Dispatchers.Main) {
+                    binding?.youtubeLoading?.isVisible = false
+                    binding?.youtubeEmptyState?.isVisible = cachedYouTubeRows.isEmpty()
+                }
+            }
+        }
+    }
+
+    private fun searchYouTube(query: String) {
+        searchJob?.cancel()
+        setKey(YOUTUBE_LAST_SEARCH_KEY, query)
+        binding?.youtubeLoading?.isVisible = true
+        binding?.youtubeEmptyState?.isVisible = false
+
+        searchJob = viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                // Use upgraded native YouTubeProvider (structured ytInitialData parser) first for accurate results
+                val nativeProvider = getNativeYouTubeProvider()
+                var results = nativeProvider.search(query)
+
+                // Fallback to SmartTube plugin if native search returns empty
+                if (results.isEmpty()) {
+                    val smartTube = APIHolder.allProviders.firstOrNull {
+                        it.name.contains("SmartTube", ignoreCase = true)
+                    }
+                    if (smartTube != null) {
+                        results = smartTube.search(query).orEmpty()
+                    }
+                }
+
+                val rows = if (results.isNotEmpty()) {
+                    results.chunked(10).mapIndexed { index, chunk ->
+                        val rowTitle = when (index) {
+                            0 -> "Top Results for \"$query\""
+                            1 -> "More Results for \"$query\""
+                            else -> "Related Videos for \"$query\""
+                        }
+                        ExpandableHomepageList(
+                            HomePageList(
+                                name = rowTitle,
+                                list = CopyOnWriteArrayList(chunk),
+                                isHorizontalImages = true
+                            ),
+                            currentPage = 1,
+                            hasNext = false
+                        )
+                    }
+                } else emptyList()
+
+                withContext(Dispatchers.Main) {
+                    binding?.youtubeLoading?.isVisible = false
+                    if (rows.isEmpty()) {
+                        binding?.youtubeEmptyState?.isVisible = true
+                        tubeAdapter?.submitList(emptyList())
+                    } else {
+                        binding?.youtubeEmptyState?.isVisible = false
+                        tubeAdapter?.submitList(ArrayList(rows))
                     }
                 }
             } catch (e: Exception) {
@@ -313,8 +423,11 @@ class YouTubeFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        suggestionJob?.cancel()
+        searchJob?.cancel()
         binding = null
         tubeAdapter = null
+        suggestionAdapter = null
         super.onDestroyView()
     }
 }
