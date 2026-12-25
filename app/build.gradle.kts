@@ -171,6 +171,8 @@ android {
             applicationIdSuffix = ".prerelease"
             if (signingConfigs.names.contains("prerelease")) {
                 signingConfig = signingConfigs.getByName("prerelease")
+            } else if (file("release.jks").exists()) {
+                signingConfig = signingConfigs.getByName("release")
             } else {
                 logger.warn("No prerelease signing config!")
             }

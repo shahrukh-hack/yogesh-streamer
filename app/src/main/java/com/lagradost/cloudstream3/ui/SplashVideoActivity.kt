@@ -35,10 +35,16 @@ class SplashVideoActivity : FragmentActivity() {
 
     private var videoView: VideoView? = null
     private var fallbackPlayer: MediaPlayer? = null
+    private var wasPausedDuringSplash = false
     private var pinDots: List<View> = emptyList()
     private var lockErrorText: TextView? = null
     private var rememberCheckbox: CheckBox? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val safetyTimeoutRunnable = Runnable {
+        if (!isLockScreenVisible && !hasNavigated) {
+            onMediaFinished()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -68,6 +74,7 @@ class SplashVideoActivity : FragmentActivity() {
                 setVideoURI(videoUri)
                 setOnPreparedListener { mp ->
                     mp.isLooping = false
+                    StartupSoundPlayer.hasPlayedThisSession = true
                     start()
                 }
                 setOnCompletionListener {
@@ -77,6 +84,7 @@ class SplashVideoActivity : FragmentActivity() {
                     // Fallback to static banner + audio
                     if (playStartupSound) {
                         try {
+                            StartupSoundPlayer.hasPlayedThisSession = true
                             fallbackPlayer = MediaPlayer.create(this@SplashVideoActivity, R.raw.om_namah_shivaya)?.apply {
                                 setOnCompletionListener { mp ->
                                     try { mp.release() } catch (_: Exception) {}
@@ -86,28 +94,30 @@ class SplashVideoActivity : FragmentActivity() {
                         } catch (_: Exception) {}
                     }
                     fallbackImage.visibility = View.VISIBLE
-                    fallbackImage.postDelayed({ onMediaFinished() }, 5500)
+                    mainHandler.removeCallbacks(safetyTimeoutRunnable)
+                    mainHandler.postDelayed(safetyTimeoutRunnable, 5500L)
                     true
                 }
             }
         } catch (e: Exception) {
             fallbackImage.visibility = View.VISIBLE
-            fallbackImage.postDelayed({ onMediaFinished() }, 3000)
+            mainHandler.removeCallbacks(safetyTimeoutRunnable)
+            mainHandler.postDelayed(safetyTimeoutRunnable, 3000L)
         }
 
         findViewById<View>(R.id.splash_root)?.apply {
             setOnClickListener {
                 if (!isLockScreenVisible) onMediaFinished()
             }
-            // Absolute safety timeout: never stay stuck on splash video screen
-            postDelayed({
-                if (!isLockScreenVisible && !hasNavigated) onMediaFinished()
-            }, 6000)
         }
+        // Absolute safety timeout: never stay stuck on splash video screen
+        mainHandler.removeCallbacks(safetyTimeoutRunnable)
+        mainHandler.postDelayed(safetyTimeoutRunnable, 6000L)
     }
 
     private fun onMediaFinished() {
         if (hasNavigated) return
+        mainHandler.removeCallbacks(safetyTimeoutRunnable)
 
         try {
             videoView?.stopPlayback()
@@ -327,7 +337,42 @@ class SplashVideoActivity : FragmentActivity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        if (!isLockScreenVisible && !hasNavigated) {
+            wasPausedDuringSplash = true
+            mainHandler.removeCallbacks(safetyTimeoutRunnable)
+            try {
+                if (videoView?.isPlaying == true) {
+                    videoView?.pause()
+                }
+            } catch (_: Exception) {}
+            try {
+                if (fallbackPlayer?.isPlaying == true) {
+                    fallbackPlayer?.pause()
+                }
+            } catch (_: Exception) {}
+            StartupSoundPlayer.stopSound()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (wasPausedDuringSplash && !isLockScreenVisible && !hasNavigated) {
+            wasPausedDuringSplash = false
+            try {
+                videoView?.start()
+            } catch (_: Exception) {}
+            try {
+                fallbackPlayer?.start()
+            } catch (_: Exception) {}
+            mainHandler.removeCallbacks(safetyTimeoutRunnable)
+            mainHandler.postDelayed(safetyTimeoutRunnable, 4000L)
+        }
+    }
+
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
         StartupSoundPlayer.stopSound()
         try {
             videoView?.stopPlayback()

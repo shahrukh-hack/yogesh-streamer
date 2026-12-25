@@ -26,6 +26,7 @@ import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.APIHolder.removePluginMapping
 import com.lagradost.cloudstream3.AllLanguagesName
 import com.lagradost.cloudstream3.AutoDownloadMode
+import com.lagradost.cloudstream3.BuildConfig
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.removeKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
@@ -72,6 +73,7 @@ import java.io.InputStreamReader
 // Different keys for local and not since local can be removed at any time without app knowing, hence the local are getting rebuilt on every app start
 const val PLUGINS_KEY = "PLUGINS_KEY"
 const val PLUGINS_KEY_LOCAL = "PLUGINS_KEY_LOCAL"
+private const val BUNDLED_PLUGINS_VERSION_KEY = "BUNDLED_PLUGINS_EXTRACTED_VERSION_CODE"
 
 const val EXTENSIONS_CHANNEL_ID = "cloudstream3.extensions"
 const val EXTENSIONS_CHANNEL_NAME = "Extensions"
@@ -169,10 +171,19 @@ object PluginManager {
      * This might fix unrecoverable SIGSEGV exceptions when old oat files are loaded in a new app update.
      */
     fun deleteAllOatFiles(context: Context) {
-        File("${context.filesDir}/${ONLINE_PLUGINS_FOLDER}").listFiles()?.forEach { repo ->
-            repo.listFiles { file -> file.name == "oat" && file.isDirectory }?.forEach { file ->
-                val success = file.deleteRecursively()
-                Log.i(TAG, "Deleted oat directory: ${file.absolutePath} Success=$success")
+        listOf(
+            File("${context.filesDir}/${ONLINE_PLUGINS_FOLDER}"),
+            File(context.filesDir, "bundled_plugins")
+        ).forEach { root ->
+            File(root, "oat").takeIf { it.isDirectory }?.let { oatDir ->
+                val success = oatDir.deleteRecursively()
+                Log.i(TAG, "Deleted oat directory: ${oatDir.absolutePath} Success=$success")
+            }
+            root.listFiles()?.forEach { repo ->
+                repo.listFiles { file -> file.name == "oat" && file.isDirectory }?.forEach { file ->
+                    val success = file.deleteRecursively()
+                    Log.i(TAG, "Deleted oat directory: ${file.absolutePath} Success=$success")
+                }
             }
         }
     }
@@ -234,76 +245,161 @@ object PluginManager {
         val isDisabled = onlineData.plugin.status == PROVIDER_STATUS_DOWN
 
         fun validOnlineData(context: Context): Boolean {
-            return getPluginPath(
+            val expectedOnlinePath = getPluginPath(
                 context,
                 savedData.internalName,
                 onlineData.repositoryData.url
-            ).absolutePath == savedData.filePath
+            ).absolutePath
+            if (expectedOnlinePath == savedData.filePath) return true
+
+            val bundledDir = File(context.filesDir, "bundled_plugins").absolutePath
+            return savedData.filePath.startsWith(bundledDir) &&
+                (savedData.url == onlineData.plugin.url ||
+                    (onlineData.plugin.internalName == savedData.internalName &&
+                        onlineData.repositoryData.url.contains("yogesh-streamer-plugins", ignoreCase = true)))
         }
     }
+
+    private val bundledExtractLock = Any()
 
     // var allCurrentOutDatedPlugins: Set<OnlinePluginData> = emptySet()
 
     fun extractAndRegisterBundledPlugins(context: Context): List<PluginData> {
-        val extracted = mutableListOf<PluginData>()
-        safe {
-            val bundledFolder = File(context.filesDir, "bundled_plugins").apply { mkdirs() }
-            val bundledAssets = context.assets.list("plugins") ?: emptyArray()
-            val currentOnline = getPluginsOnline().toMutableList()
-            var changed = false
+        synchronized(bundledExtractLock) {
+            val extracted = mutableListOf<PluginData>()
+            safe {
+                val bundledFolder = File(context.filesDir, "bundled_plugins").apply { mkdirs() }
+                val bundledAssets = (context.assets.list("plugins") ?: emptyArray())
+                    .filter { it.endsWith(".cs3") }
+                if (bundledAssets.isEmpty()) return@safe
 
-            for (assetName in bundledAssets) {
-                if (!assetName.endsWith(".cs3")) continue
-                val targetFile = File(bundledFolder, assetName)
-                try {
-                    context.assets.open("plugins/$assetName").use { input ->
-                        targetFile.outputStream().use { output ->
-                            input.copyTo(output)
+                val currentOnline = getPluginsOnline().toMutableList()
+                val lastExtractedVersion = getKey<Int>(BUNDLED_PLUGINS_VERSION_KEY) ?: -1
+                val isNewAppVersion = lastExtractedVersion != BuildConfig.VERSION_CODE
+
+                // Fast path: skip all disk copying & ZIP manifest reads when app version matches and every file is intact
+                if (!isNewAppVersion) {
+                    val allPresent = bundledAssets.all { assetName ->
+                        val targetFile = File(bundledFolder, assetName)
+                        val internalName = assetName.removeSuffix(".cs3")
+                        targetFile.exists() && targetFile.length() > 0L &&
+                            currentOnline.any { it.internalName == internalName && it.filePath == targetFile.absolutePath }
+                    }
+                    if (allPresent) {
+                        extracted.addAll(
+                            bundledAssets.mapNotNull { assetName ->
+                                val internalName = assetName.removeSuffix(".cs3")
+                                currentOnline.firstOrNull { it.internalName == internalName }
+                            }
+                        )
+                        return@safe
+                    }
+                }
+
+                if (isNewAppVersion) {
+                    File(bundledFolder, "oat").takeIf { it.isDirectory }?.deleteRecursively()
+                }
+
+                var changed = false
+
+                for (assetName in bundledAssets) {
+                    val targetFile = File(bundledFolder, assetName)
+                    val internalName = assetName.removeSuffix(".cs3")
+                    val existingData = currentOnline.firstOrNull { it.internalName == internalName }
+                    val targetMissing = !targetFile.exists() || targetFile.length() == 0L
+
+                    // If we already extracted this app version and this specific file is fine, keep it
+                    if (!isNewAppVersion && !targetMissing && existingData != null) {
+                        extracted.add(existingData)
+                        continue
+                    }
+
+                    // Copy asset into a temp file first so we can inspect its version without clobbering a newer OTA update
+                    val tempFile = File(bundledFolder, "$assetName.tmp")
+                    try {
+                        context.assets.open("plugins/$assetName").use { input ->
+                            tempFile.outputStream().use { output ->
+                                input.copyTo(output)
+                            }
                         }
+                    } catch (e: Exception) {
+                        tempFile.delete()
+                        logError(e)
+                        if (existingData != null) extracted.add(existingData)
+                        continue
                     }
-                } catch (e: Exception) {
-                    logError(e)
-                }
-                val assetVersion = try {
-                    java.util.zip.ZipFile(targetFile).use { zip ->
-                        val entry = zip.getEntry("manifest.json")
-                        if (entry != null) {
-                            val jsonText = zip.getInputStream(entry).bufferedReader().readText()
-                            parseJson<BasePlugin.Manifest>(jsonText).version ?: 1
-                        } else 1
-                    }
-                } catch (e: Exception) { 1 }
 
-                val internalName = assetName.removeSuffix(".cs3")
-                var data = currentOnline.firstOrNull { it.internalName == internalName }
-                if (data == null) {
-                    data = PluginData(
-                        internalName = internalName,
-                        url = "https://raw.githubusercontent.com/shahrukh-hack/yogesh-streamer-plugins/builds/$assetName",
-                        isOnline = true,
-                        filePath = targetFile.absolutePath,
-                        version = assetVersion
-                    )
-                    currentOnline.add(data)
-                    changed = true
-                } else {
-                    val updated = data.copy(
-                        filePath = targetFile.absolutePath,
-                        version = maxOf(data.version, assetVersion)
-                    )
-                    if (updated != data) {
-                        currentOnline[currentOnline.indexOf(data)] = updated
-                        data = updated
-                        changed = true
+                    val assetVersion = try {
+                        java.util.zip.ZipFile(tempFile).use { zip ->
+                            val entry = zip.getEntry("manifest.json")
+                            if (entry != null) {
+                                val jsonText = zip.getInputStream(entry).bufferedReader().readText()
+                                parseJson<BasePlugin.Manifest>(jsonText).version ?: 1
+                            } else 1
+                        }
+                    } catch (_: Exception) {
+                        1
                     }
+
+                    // Keep newer OTA-updated plugin on disk; replace if missing or bundled version is same/newer
+                    val keepExistingOta = !targetMissing && existingData != null && existingData.version > assetVersion &&
+                        existingData.filePath == targetFile.absolutePath
+
+                    if (keepExistingOta) {
+                        tempFile.delete()
+                        existingData?.let { extracted.add(it) }
+                        continue
+                    }
+
+                    try {
+                        if (targetFile.exists()) {
+                            targetFile.setWritable(true)
+                            targetFile.delete()
+                        }
+                        if (!tempFile.renameTo(targetFile)) {
+                            tempFile.copyTo(targetFile, overwrite = true)
+                            tempFile.delete()
+                        }
+                    } catch (e: Exception) {
+                        tempFile.delete()
+                        logError(e)
+                    }
+
+                    val expectedUrl =
+                        "https://raw.githubusercontent.com/shahrukh-hack/yogesh-streamer-plugins/builds/$assetName"
+                    val updatedData = if (existingData == null) {
+                        PluginData(
+                            internalName = internalName,
+                            url = expectedUrl,
+                            isOnline = true,
+                            filePath = targetFile.absolutePath,
+                            version = assetVersion
+                        ).also {
+                            currentOnline.add(it)
+                            changed = true
+                        }
+                    } else {
+                        val updated = existingData.copy(
+                            url = existingData.url ?: expectedUrl,
+                            filePath = targetFile.absolutePath,
+                            version = assetVersion
+                        )
+                        if (updated != existingData) {
+                            currentOnline[currentOnline.indexOf(existingData)] = updated
+                            changed = true
+                        }
+                        updated
+                    }
+                    extracted.add(updatedData)
                 }
-                extracted.add(data)
+
+                if (changed) {
+                    setKey(PLUGINS_KEY, currentOnline.toTypedArray())
+                }
+                setKey(BUNDLED_PLUGINS_VERSION_KEY, BuildConfig.VERSION_CODE)
             }
-            if (changed) {
-                setKey(PLUGINS_KEY, currentOnline.toTypedArray())
-            }
+            return extracted
         }
-        return extracted
     }
 
     suspend fun loadCastleTvProvider(context: Context): Boolean {
@@ -569,44 +665,11 @@ object PluginManager {
     suspend fun ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(context: Context) {
         assertNonRecursiveCallstack()
 
-                // Auto-extract and register strictly MovieBox on initial startup
-        safe {
-            val bundledFolder = File(context.filesDir, "bundled_plugins").apply { mkdirs() }
-            val bundledAssets = context.assets.list("plugins") ?: emptyArray()
-            val currentOnline = getPluginsOnline().toMutableList()
-            var changed = false
+        // Ensure bundled plugins are extracted atomically (fast no-op when already extracted for this app version)
+        extractAndRegisterBundledPlugins(context)
 
-            for (assetName in bundledAssets) {
-                if (!assetName.endsWith(".cs3")) continue
-                val targetFile = File(bundledFolder, assetName)
-                if (!targetFile.exists() || targetFile.length() == 0L) {
-                    context.assets.open("plugins/$assetName").use { input ->
-                        targetFile.outputStream().use { output ->
-                            input.copyTo(output)
-                        }
-                    }
-                }
-                val internalName = assetName.removeSuffix(".cs3")
-                if (currentOnline.none { it.internalName == internalName }) {
-                    currentOnline.add(
-                        PluginData(
-                            internalName = internalName,
-                            url = "https://raw.githubusercontent.com/shahrukh-hack/yogesh-streamer-plugins/builds/$assetName",
-                            isOnline = true,
-                            filePath = targetFile.absolutePath,
-                            version = 1
-                        )
-                    )
-                    changed = true
-                }
-            }
-            if (changed) {
-                setKey(PLUGINS_KEY, currentOnline.toTypedArray())
-            }
-        }
-
-                // Load all saved online plugins (starts with CastleTvProvider on fresh install, and keeps any user-installed/enabled plugins across restarts)
-                val savedPlugins: List<PluginData> = getPluginsOnline().toList()
+        // Load all saved online plugins (starts with bundled plugins on fresh install, keeps user-installed & OTA-updated plugins across restarts)
+        val savedPlugins: List<PluginData> = getPluginsOnline().toList()
         savedPlugins.amap { pluginData: PluginData ->
             val file = File(pluginData.filePath)
             if (file.exists()) {

@@ -1393,9 +1393,14 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
         ioSafe { SafeFile.check(this@MainActivity) }
 
         // ALWAYS extract bundled plugins and load CastleTvProvider first so Home is instant
+        // while preserving the user's chosen home provider across restarts
         ioSafe {
             val castleLoaded = PluginManager.loadCastleTvProvider(this@MainActivity)
-            DataStoreHelper.currentHomePage = "Castle TV (Use VLC)"
+            val savedHome = DataStoreHelper.currentHomePage
+            val hasValidSavedHome = !savedHome.isNullOrBlank() && savedHome != APIRepository.noneApi.name
+            if (!hasValidSavedHome && castleLoaded) {
+                DataStoreHelper.currentHomePage = "Castle TV (Use VLC)"
+            }
             mainPluginsLoadedEvent.invoke(castleLoaded)
             reloadHomeEvent.invoke(true)
         }
@@ -1407,38 +1412,26 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
         } else {
             lastError = null
             ioSafe {
-                ioSafe {
-                    if (settingsManager.getBoolean(
-                            getString(R.string.auto_update_plugins_key),
-                            true
-                        )
-                    ) {
-                        PluginManager.___DO_NOT_CALL_FROM_A_PLUGIN_updateAllOnlinePluginsAndLoadThem(
-                            this@MainActivity
-                        )
-                    } else {
-                        ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(this@MainActivity)
-                    }
-
-                    // Automatically download and enable all official plugins in background
-                    val autoDownloadPlugin = AutoDownloadMode.getEnum(
-                        settingsManager.getInt(
-                            getString(R.string.auto_download_plugins_key),
-                            AutoDownloadMode.Disable.value
-                        )
-                    ) ?: AutoDownloadMode.Disable
-                    // Auto-download disabled - users install plugins on-demand only
-                }
-
-                ioSafe {
-                    PluginManager.___DO_NOT_CALL_FROM_A_PLUGIN_loadAllLocalPlugins(
-                        this@MainActivity,
-                        false
+                if (settingsManager.getBoolean(
+                        getString(R.string.auto_update_plugins_key),
+                        true
                     )
+                ) {
+                    PluginManager.___DO_NOT_CALL_FROM_A_PLUGIN_updateAllOnlinePluginsAndLoadThem(
+                        this@MainActivity
+                    )
+                } else {
+                    ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(this@MainActivity)
                 }
 
-// Add your channel creation here
+                // Auto-download disabled - users install plugins on-demand only
+            }
 
+            ioSafe {
+                PluginManager.___DO_NOT_CALL_FROM_A_PLUGIN_loadAllLocalPlugins(
+                    this@MainActivity,
+                    false
+                )
             }
         }
 

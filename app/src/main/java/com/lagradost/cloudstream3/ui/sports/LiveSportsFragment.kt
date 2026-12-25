@@ -8,10 +8,9 @@ import androidx.core.view.isVisible
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import com.lagradost.cloudstream3.APIHolder.allProviders
-import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.MainAPI
+import com.lagradost.cloudstream3.MainActivity.Companion.afterPluginsLoadedEvent
 import com.lagradost.cloudstream3.R
-import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.databinding.FragmentLiveSportsBinding
 import com.lagradost.cloudstream3.mvvm.Resource
@@ -22,7 +21,6 @@ import com.lagradost.cloudstream3.ui.home.ParentItemAdapter
 import com.lagradost.cloudstream3.ui.result.START_ACTION_RESUME_LATEST
 import com.lagradost.cloudstream3.ui.search.SEARCH_ACTION_LOAD
 import com.lagradost.cloudstream3.ui.search.SearchClickCallback
-import com.lagradost.cloudstream3.ui.search.SearchHelper
 import com.lagradost.cloudstream3.ui.settings.Globals.TV
 import com.lagradost.cloudstream3.ui.settings.Globals.isLayout
 import com.lagradost.cloudstream3.utils.AppContextUtils
@@ -31,19 +29,49 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
 class LiveSportsFragment : Fragment() {
     companion object {
-        // High-performance In-Memory Stale-While-Revalidate (SWR) Cache
-        private val cachedSportsRows = CopyOnWriteArrayList<ExpandableHomepageList>()
+        // High-performance In-Memory Stale-While-Revalidate (SWR) Cache keyed by provider name
+        private val cachedProviderRows = ConcurrentHashMap<String, List<ExpandableHomepageList>>()
         private var lastFetchTimestamp: Long = 0L
+        private var lastLoadedProviderCount: Int = 0
         private const val CACHE_EXPIRY_MS = 5 * 60 * 1000L // 5 minutes freshness
+
+        private fun getSortedCachedRows(): List<ExpandableHomepageList> {
+            return sortSportsRowsStatic(cachedProviderRows.values.flatten())
+        }
+
+        private fun sortSportsRowsStatic(rows: List<ExpandableHomepageList>): List<ExpandableHomepageList> {
+            return rows.sortedWith(
+                compareByDescending<ExpandableHomepageList> { row ->
+                    val title = row.list.name.lowercase()
+                    when {
+                        title.contains("live") || title.contains("🔴") -> 3
+                        title.contains("cricket") || title.contains("match") -> 2
+                        title.contains("sports") -> 1
+                        else -> 0
+                    }
+                }.thenBy { it.list.name.lowercase() }
+            )
+        }
     }
 
     private var binding: FragmentLiveSportsBinding? = null
     private var sportsAdapter: ParentItemAdapter? = null
     private var fetchJob: Job? = null
+
+    private val onPluginsLoadedListener: (Boolean) -> Unit = {
+        activity?.runOnUiThread {
+            if (!isAdded || binding == null) return@runOnUiThread
+            val availableCount = getSportsProviders().size
+            if (availableCount > lastLoadedProviderCount || cachedProviderRows.isEmpty()) {
+                loadSportsContent(forceRefresh = false)
+            }
+        }
+    }
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -80,14 +108,22 @@ class LiveSportsFragment : Fragment() {
             loadSportsContent(forceRefresh = true)
         }
 
+        // Automatically refresh when background plugins finish loading so users never need to click Refresh
+        afterPluginsLoadedEvent += onPluginsLoadedListener
+
+        val cachedRows = getSortedCachedRows()
+        val currentProviderCount = getSportsProviders().size
+
         // Instant 0ms Render from SWR Cache if available
-        if (cachedSportsRows.isNotEmpty()) {
-            sportsAdapter?.submitList(ArrayList(cachedSportsRows))
+        if (cachedRows.isNotEmpty()) {
+            sportsAdapter?.submitList(cachedRows)
             binding?.sportsLoading?.isVisible = false
             binding?.sportsEmptyState?.isVisible = false
 
-            // Background revalidation if stale
-            if (System.currentTimeMillis() - lastFetchTimestamp > CACHE_EXPIRY_MS) {
+            // Background revalidation if stale OR if more sports providers finished loading since last fetch
+            if (System.currentTimeMillis() - lastFetchTimestamp > CACHE_EXPIRY_MS ||
+                currentProviderCount > lastLoadedProviderCount
+            ) {
                 loadSportsContent(forceRefresh = false)
             }
         } else {
@@ -95,58 +131,51 @@ class LiveSportsFragment : Fragment() {
         }
     }
 
-    private fun sortSportsRows(rows: List<ExpandableHomepageList>): List<ExpandableHomepageList> {
-        return rows.sortedByDescending { row ->
-            val title = row.list.name.lowercase()
-            when {
-                title.contains("live") || title.contains("🔴") -> 3
-                title.contains("cricket") || title.contains("match") -> 2
-                title.contains("sports") -> 1
-                else -> 0
-            }
+    private fun getSportsProviders(): List<MainAPI> {
+        return allProviders.filter { api ->
+            if (!api.hasMainPage) return@filter false
+            val name = api.name.lowercase()
+            name.contains("cric") || name.contains("sport") ||
+                name.contains("sktech") || name.contains("jio") ||
+                name.contains("daddy") || name.contains("elite") ||
+                name.contains("publicsports") || name.contains("fancode") ||
+                name.contains("iptv") || api.supportedTypes.contains(TvType.Live)
         }
     }
 
     private fun loadSportsContent(forceRefresh: Boolean = false) {
         fetchJob?.cancel()
 
-        if (forceRefresh || cachedSportsRows.isEmpty()) {
+        if (forceRefresh || cachedProviderRows.isEmpty()) {
             binding?.sportsLoading?.isVisible = true
             binding?.sportsEmptyState?.isVisible = false
         }
 
-        fetchJob = lifecycleScope.launch(Dispatchers.IO) {
+        fetchJob = viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val sportsProviders = allProviders.filter { api ->
-                    val name = api.name.lowercase()
-                    name.contains("cric") || name.contains("sport") ||
-                    name.contains("sktech") || name.contains("sk") ||
-                    name.contains("jio") || name.contains("daddy") || name.contains("elite") ||
-                    name.contains("publicsports") || name.contains("fancode") || name.contains("iptv") ||
-                    api.supportedTypes.contains(TvType.Live)
-                }
+                val sportsProviders = getSportsProviders()
+                lastLoadedProviderCount = sportsProviders.size
 
                 if (sportsProviders.isEmpty()) {
                     withContext(Dispatchers.Main) {
                         binding?.sportsLoading?.isVisible = false
-                        if (cachedSportsRows.isEmpty()) {
+                        if (cachedProviderRows.isEmpty()) {
                             binding?.sportsEmptyState?.isVisible = true
                         }
                     }
                     return@launch
                 }
 
-                val accumulatedRows = CopyOnWriteArrayList<ExpandableHomepageList>()
-                if (!forceRefresh && cachedSportsRows.isNotEmpty()) {
-                    accumulatedRows.addAll(cachedSportsRows)
+                // Race-free per-provider row map
+                val sessionRows = ConcurrentHashMap<String, List<ExpandableHomepageList>>()
+                if (!forceRefresh) {
+                    sessionRows.putAll(cachedProviderRows)
                 }
 
                 // Progressive Parallel Execution: Each provider updates the UI immediately upon completion
                 val jobs = sportsProviders.map { provider ->
                     launch(Dispatchers.IO) {
                         try {
-                            if (!provider.hasMainPage) return@launch
-
                             // 3.5s strict per-provider timeout guard: slow/hung servers will NEVER block the UI
                             withTimeoutOrNull(3500L) {
                                 val repo = APIRepository(provider)
@@ -171,13 +200,9 @@ class LiveSportsFragment : Fragment() {
                                     }
 
                                     if (newRows.isNotEmpty()) {
-                                        // Filter out any older rows from this exact provider before appending fresh ones
-                                        val filtered = accumulatedRows.filterNot { it.list.name.startsWith(provider.name) }
-                                        accumulatedRows.clear()
-                                        accumulatedRows.addAll(filtered)
-                                        accumulatedRows.addAll(newRows)
-
-                                        val sortedSnapshot = sortSportsRows(ArrayList(accumulatedRows))
+                                        sessionRows[provider.name] = newRows
+                                        cachedProviderRows[provider.name] = newRows
+                                        val sortedSnapshot = sortSportsRowsStatic(sessionRows.values.flatten())
 
                                         // Progressive instant dispatch to UI
                                         withContext(Dispatchers.Main) {
@@ -197,11 +222,15 @@ class LiveSportsFragment : Fragment() {
                 // Wait for all progressive jobs to conclude
                 jobs.forEach { it.join() }
 
-                // Save final state into high-speed memory cache
-                val finalSorted = sortSportsRows(ArrayList(accumulatedRows))
-                cachedSportsRows.clear()
-                cachedSportsRows.addAll(finalSorted)
-                lastFetchTimestamp = System.currentTimeMillis()
+                if (forceRefresh && sessionRows.isNotEmpty()) {
+                    cachedProviderRows.clear()
+                    cachedProviderRows.putAll(sessionRows)
+                }
+
+                val finalSorted = sortSportsRowsStatic(sessionRows.values.flatten())
+                if (finalSorted.isNotEmpty()) {
+                    lastFetchTimestamp = System.currentTimeMillis()
+                }
 
                 withContext(Dispatchers.Main) {
                     binding?.sportsLoading?.isVisible = false
@@ -216,7 +245,7 @@ class LiveSportsFragment : Fragment() {
                 logError(e)
                 withContext(Dispatchers.Main) {
                     binding?.sportsLoading?.isVisible = false
-                    if (cachedSportsRows.isEmpty()) {
+                    if (cachedProviderRows.isEmpty()) {
                         binding?.sportsEmptyState?.isVisible = true
                     }
                 }
@@ -225,6 +254,7 @@ class LiveSportsFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        afterPluginsLoadedEvent -= onPluginsLoadedListener
         fetchJob?.cancel()
         binding = null
         sportsAdapter = null

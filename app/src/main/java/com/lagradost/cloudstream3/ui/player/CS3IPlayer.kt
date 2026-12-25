@@ -1296,9 +1296,12 @@ class CS3IPlayer : IPlayer {
                             if (videoBufferMs <= 0) {
                                 DefaultLoadControl.DEFAULT_MAX_BUFFER_MS
                             } else {
-                                videoBufferMs.toInt()
+                                maxOf(
+                                    videoBufferMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                                    DefaultLoadControl.DEFAULT_MIN_BUFFER_MS
+                                )
                             },
-                            DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS,
+                            1500, // Faster initial playback start (1.5s vs default 2.5s)
                             DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
                         ).build()
                 )
