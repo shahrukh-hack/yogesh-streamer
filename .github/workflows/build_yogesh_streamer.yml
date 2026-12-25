@@ -2,7 +2,7 @@ name: Build Yogesh Streamer APK
 
 on:
   push:
-    branches: [ master, main ]
+    branches: [ master, main, beta ]
     tags:
       - 'v*'
   pull_request:
@@ -10,6 +10,10 @@ on:
 
 permissions:
   contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -23,13 +27,13 @@ jobs:
           fetch-depth: 0
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v3
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
@@ -51,38 +55,62 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
             git add -f app/release.jks
-            git commit -m "ðŸ’Ž Permanently lock in release.jks signing key for seamless OTA updates" || true
+            git commit -m "💎 Permanently lock in release.jks signing key for seamless OTA updates" || true
             git push origin HEAD:${{ github.ref_name }} || true
           else
             echo "Permanent app/release.jks exists. Reusing identical cryptographic signature."
           fi
 
       - name: Build APKs
-        run: ./gradlew assembleStableRelease --stacktrace
+        run: |
+          if [ "${{ github.ref }}" = "refs/heads/beta" ]; then
+            echo "BUILD_FLAVOR=prerelease" >> $GITHUB_ENV
+            ./gradlew assemblePrereleaseRelease --stacktrace
+          else
+            echo "BUILD_FLAVOR=stable" >> $GITHUB_ENV
+            ./gradlew assembleStableRelease --stacktrace
+          fi
 
       - name: Prepare APK Artifacts
         run: |
           mkdir -p output_apks
           VERSION_NAME=$(grep 'versionName =' gradle/libs.versions.toml | cut -d '"' -f 2)
           echo "VERSION_NAME=$VERSION_NAME" >> $GITHUB_ENV
-          echo "Building for Version: $VERSION_NAME"
-          find app/build/outputs/apk/stable/release/ -name "*.apk" -exec cp {} output_apks/YogeshStreamer-v${VERSION_NAME}.apk \;
+          if [ "$BUILD_FLAVOR" = "prerelease" ]; then
+            echo "Building Beta Pre-Release APK for Version: ${VERSION_NAME}-PRE"
+            find app/build/outputs/apk/prerelease/release/ -name "*.apk" -exec cp {} output_apks/YogeshStreamer-Beta-v${VERSION_NAME}-PRE.apk \;
+          else
+            echo "Building Stable Release APK for Version: $VERSION_NAME"
+            find app/build/outputs/apk/stable/release/ -name "*.apk" -exec cp {} output_apks/YogeshStreamer-v${VERSION_NAME}.apk \;
+          fi
           cd output_apks
           ls -lah
 
       - name: Upload APK as Workflow Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: YogeshStreamer-APK
+          name: YogeshStreamer-${{ env.BUILD_FLAVOR }}-APK
           path: output_apks/*.apk
           retention-days: 30
 
-      - name: Create or Update GitHub Release
+      - name: Create or Update Beta Pre-Release
         uses: softprops/action-gh-release@v2
-        if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')
+        if: github.ref == 'refs/heads/beta'
         with:
-          tag_name: v${{ env.VERSION_NAME }}
-          name: "Yogesh Streamer v${{ env.VERSION_NAME }} Official Release"
+          tag_name: pre-release
+          target_commitish: beta
+          name: "Yogesh Streamer Beta v${{ env.VERSION_NAME }}-PRE (Testing)"
+          files: output_apks/*.apk
+          draft: false
+          prerelease: true
+          generate_release_notes: true
+
+      - name: Create or Update Stable GitHub Release
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: "Yogesh Streamer ${{ github.ref_name }} Official Release"
           files: output_apks/*.apk
           draft: false
           prerelease: false
