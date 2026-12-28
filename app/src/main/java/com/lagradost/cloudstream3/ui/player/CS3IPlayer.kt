@@ -125,6 +125,7 @@ import okhttp3.ConnectionPool
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import org.chromium.net.CronetEngine
+import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ExecutorService
@@ -871,10 +872,12 @@ class CS3IPlayer : IPlayer {
             return when {
                 lower.contains("c=android_vr") ->
                     "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12; GB) gzip"
-                lower.contains("c=android") ->
-                    "com.google.android.youtube/19.45.38 (Linux; U; Android 14; en_US) gzip"
-                lower.contains("c=ios") ->
-                    "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)"
+                YoutubeParsingHelper.isVisionOsStreamingUrl(url) || lower.contains("visionos") ->
+                    YoutubeParsingHelper.getVisionOsUserAgent(null)
+                YoutubeParsingHelper.isIosStreamingUrl(url) ->
+                    YoutubeParsingHelper.getIosUserAgent(null)
+                YoutubeParsingHelper.isAndroidStreamingUrl(url) ->
+                    YoutubeParsingHelper.getAndroidUserAgent(null)
                 lower.contains("c=tvhtml5") ->
                     "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
                 else ->
@@ -882,127 +885,20 @@ class CS3IPlayer : IPlayer {
             }
         }
 
-        /**
-         * Splits unbounded googlevideo.com requests into 2 MB Range chunks (matching NewPipe/SmartTube)
-         * to bypass YouTube's single-stream startup bandwidth throttling.
-         */
-        private class ChunkedYouTubeDataSource(
-            private val upstream: DataSource,
-            private val chunkSizeBytes: Long = 2L * 1024L * 1024L,
-        ) : DataSource {
-            private var originalSpec: DataSpec? = null
-            private var nextPosition: Long = 0L
-            private var totalRemaining: Long = C.LENGTH_UNSET.toLong()
-            private var chunkRemaining: Long = C.LENGTH_UNSET.toLong()
-            private var isOpen: Boolean = false
-
-            override fun addTransferListener(transferListener: TransferListener) {
-                upstream.addTransferListener(transferListener)
-            }
-
-            override fun open(dataSpec: DataSpec): Long {
-                val url = dataSpec.uri.toString().lowercase()
-                val shouldChunk = url.contains("googlevideo.com") &&
-                    !url.contains(".m3u8") && !url.contains(".mpd")
-                if (!shouldChunk || (dataSpec.length != C.LENGTH_UNSET.toLong() && dataSpec.length <= chunkSizeBytes)) {
-                    originalSpec = null
-                    isOpen = true
-                    return upstream.open(dataSpec)
-                }
-
-                originalSpec = dataSpec
-                nextPosition = dataSpec.position
-                totalRemaining = dataSpec.length
-                openNextChunk()
-                return totalRemaining
-            }
-
-            private fun openNextChunk(): Boolean {
-                val base = originalSpec ?: return false
-                if (totalRemaining == 0L) return false
-
-                val reqLen = if (totalRemaining == C.LENGTH_UNSET.toLong()) {
-                    chunkSizeBytes
-                } else {
-                    minOf(chunkSizeBytes, totalRemaining)
-                }
-                val chunkSpec = base.buildUpon()
-                    .setPosition(nextPosition)
-                    .setLength(reqLen)
-                    .build()
-
-                val openedLen = upstream.open(chunkSpec)
-                isOpen = true
-
-                if (totalRemaining == C.LENGTH_UNSET.toLong()) {
-                    val contentRange = upstream.responseHeaders.entries
-                        .firstOrNull { it.key.equals("Content-Range", ignoreCase = true) }
-                        ?.value?.firstOrNull()
-                    val totalSize = contentRange?.substringAfterLast("/")?.trim()?.toLongOrNull()
-                    if (totalSize != null && totalSize > nextPosition) {
-                        totalRemaining = totalSize - nextPosition
-                    }
-                }
-
-                chunkRemaining = when {
-                    openedLen != C.LENGTH_UNSET.toLong() -> openedLen
-                    totalRemaining != C.LENGTH_UNSET.toLong() -> minOf(reqLen, totalRemaining)
-                    else -> reqLen
-                }
-                return chunkRemaining != 0L
-            }
-
-            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-                if (length == 0) return 0
-                if (originalSpec == null) {
-                    return upstream.read(buffer, offset, length)
-                }
-                if (totalRemaining == 0L) return C.RESULT_END_OF_INPUT
-
-                while (true) {
-                    if (!isOpen && !openNextChunk()) {
-                        return C.RESULT_END_OF_INPUT
-                    }
-                    val read = upstream.read(buffer, offset, length)
-                    if (read == C.RESULT_END_OF_INPUT) {
-                        closeUpstreamQuietly()
-                        if (totalRemaining == 0L || (totalRemaining == C.LENGTH_UNSET.toLong() && chunkRemaining > 0L)) {
-                            totalRemaining = 0L
-                            return C.RESULT_END_OF_INPUT
-                        }
-                        if (!openNextChunk()) {
-                            return C.RESULT_END_OF_INPUT
-                        }
-                        continue
-                    }
-                    nextPosition += read
-                    if (totalRemaining != C.LENGTH_UNSET.toLong()) {
-                        totalRemaining = (totalRemaining - read).coerceAtLeast(0L)
-                    }
-                    if (chunkRemaining != C.LENGTH_UNSET.toLong()) {
-                        chunkRemaining = (chunkRemaining - read).coerceAtLeast(0L)
-                    }
-                    return read
-                }
-            }
-
-            private fun closeUpstreamQuietly() {
-                if (isOpen) {
-                    isOpen = false
-                    try {
-                        upstream.close()
-                    } catch (_: Throwable) {
-                    }
-                }
-            }
-
-            override fun getUri(): Uri? = upstream.uri
-
-            override fun getResponseHeaders(): Map<String, List<String>> = upstream.responseHeaders
-
-            override fun close() {
-                originalSpec = null
-                closeUpstreamQuietly()
+        private fun resolveExtraHeadersForUrl(url: String?): Map<String, String> {
+            if (url == null || !isGoogleVideoUrl(url)) return emptyMap()
+            return if (YoutubeParsingHelper.isWebStreamingUrl(url) ||
+                YoutubeParsingHelper.isWebEmbeddedPlayerStreamingUrl(url)
+            ) {
+                mapOf(
+                    "Origin" to "https://www.youtube.com",
+                    "Referer" to "https://www.youtube.com",
+                    "Sec-Fetch-Dest" to "empty",
+                    "Sec-Fetch-Mode" to "cors",
+                    "Sec-Fetch-Site" to "cross-site"
+                )
+            } else {
+                emptyMap()
             }
         }
 
@@ -1020,10 +916,34 @@ class CS3IPlayer : IPlayer {
                     .build()
             }
 
-            val ua = resolveUserAgentForUrl(targetUrl, USER_AGENT)
+            val isGoogleVideo = isGoogleVideoUrl(targetUrl)
+            val explicitUa = headers?.entries?.find {
+                it.key.equals("User-Agent", ignoreCase = true)
+            }?.value
+            val ua = if (isGoogleVideo) {
+                val lower = targetUrl?.lowercase().orEmpty()
+                if (lower.contains("c=android_vr") && !explicitUa.isNullOrBlank() && explicitUa.contains("vr", ignoreCase = true)) {
+                    explicitUa
+                } else {
+                    resolveUserAgentForUrl(targetUrl, explicitUa ?: USER_AGENT)
+                }
+            } else {
+                explicitUa ?: USER_AGENT
+            }
+
             val source = OkHttpDataSource.Factory(client).setUserAgent(ua)
-            if (!headers.isNullOrEmpty()) {
-                source.setDefaultRequestProperties(headers)
+            val finalHeaders = if (isGoogleVideo) {
+                val sanitized = headers.orEmpty().filterKeys { k ->
+                    !k.equals("User-Agent", ignoreCase = true) &&
+                        !k.equals("Referer", ignoreCase = true) &&
+                        !k.equals("Origin", ignoreCase = true)
+                }
+                sanitized + resolveExtraHeadersForUrl(targetUrl)
+            } else {
+                headers.orEmpty()
+            }
+            if (finalHeaders.isNotEmpty()) {
+                source.setDefaultRequestProperties(finalHeaders)
             }
             return source
         }
@@ -1071,12 +991,21 @@ class CS3IPlayer : IPlayer {
             engine: CronetEngine?,
             interceptor: Interceptor?,
         ): HttpDataSource.Factory {
+            val isGoogleVideo = isGoogleVideoUrl(link.url)
             val explicitUa = link.headers.entries.find {
                 it.key.equals("User-Agent", ignoreCase = true)
             }?.value
-            val userAgent = explicitUa ?: resolveUserAgentForUrl(link.url, USER_AGENT)
+            val userAgent = if (isGoogleVideo) {
+                val lower = link.url.lowercase()
+                if (lower.contains("c=android_vr") && !explicitUa.isNullOrBlank() && explicitUa.contains("vr", ignoreCase = true)) {
+                    explicitUa
+                } else {
+                    resolveUserAgentForUrl(link.url, explicitUa ?: USER_AGENT)
+                }
+            } else {
+                explicitUa ?: USER_AGENT
+            }
 
-            val isGoogleVideo = isGoogleVideoUrl(link.url)
             val usePooledOkHttp = interceptor != null || engine == null || isAdaptiveOrLiveStream(link) || isGoogleVideo
             val source = if (usePooledOkHttp) {
                 Log.d(TAG, "Using pooled OkHttpDataSource for $link")
@@ -1098,13 +1027,17 @@ class CS3IPlayer : IPlayer {
                     .setHandleSetCookieRequests(true)
             }
 
-            // Do no include empty referer, and never attach extraneous referers to googlevideo.com URLs
-            val refererMap =
-                if (link.referer.isBlank() || isGoogleVideo) emptyMap() else mapOf("referer" to link.referer)
-
-            // These are extra headers the browser like to insert, not sure if we want to include them
-            // for WIDEVINE/drm as well? Do that if someone gets 404 and creates an issue.
-            val headers = refererMap + link.headers // Adds the headers from the provider, e.g Authorization
+            val headers = if (isGoogleVideo) {
+                val sanitized = link.headers.filterKeys { k ->
+                    !k.equals("User-Agent", ignoreCase = true) &&
+                        !k.equals("Referer", ignoreCase = true) &&
+                        !k.equals("Origin", ignoreCase = true)
+                }
+                sanitized + resolveExtraHeadersForUrl(link.url)
+            } else {
+                val refererMap = if (link.referer.isBlank()) emptyMap() else mapOf("referer" to link.referer)
+                refererMap + link.headers
+            }
 
             return source.apply {
                 setDefaultRequestProperties(headers)
@@ -1587,18 +1520,10 @@ class CS3IPlayer : IPlayer {
         // Bypass disk SimpleCache for live/adaptive HLS & DASH streams, YouTube googlevideo streams,
         // and whenever disk cache is disabled (0 bytes) to prevent flash I/O thrashing and throttling.
         val isYouTubeVideo = isGoogleVideoUrl(currentLink?.url)
-        val effectiveOnlineSource: DataSource.Factory? = if (onlineSource == null) {
-            null
-        } else if (isYouTubeVideo && !isAdaptiveStream) {
-            DataSource.Factory { ChunkedYouTubeDataSource(onlineSource.createDataSource()) }
-        } else {
-            onlineSource
-        }
-
-        val dataSourceFactory: DataSource.Factory? = if (effectiveOnlineSource == null) {
+        val dataSourceFactory: DataSource.Factory? = if (onlineSource == null) {
             null
         } else if (isAdaptiveStream || isYouTubeVideo || simpleCacheSize <= 0L) {
-            effectiveOnlineSource
+            onlineSource
         } else {
             if (simpleCache == null)
                 simpleCache = getCache(context, simpleCacheSize)
@@ -1607,10 +1532,10 @@ class CS3IPlayer : IPlayer {
             if (activeCache != null) {
                 CacheDataSource.Factory().apply {
                     setCache(activeCache)
-                    setUpstreamDataSourceFactory(effectiveOnlineSource)
+                    setUpstreamDataSourceFactory(onlineSource)
                 }
             } else {
-                effectiveOnlineSource
+                onlineSource
             }
         }
 
@@ -2127,12 +2052,7 @@ class CS3IPlayer : IPlayer {
         return audioTracks.mapNotNull { audio ->
             try {
                 val mediaItem = getMediaItem(MimeTypes.AUDIO_UNKNOWN, audio.url)
-                val baseFactory = createOnlineSource(audio.headers, interceptor, audio.url)
-                val dataSourceFactory: DataSource.Factory = if (isGoogleVideoUrl(audio.url)) {
-                    DataSource.Factory { ChunkedYouTubeDataSource(baseFactory.createDataSource()) }
-                } else {
-                    baseFactory
-                }
+                val dataSourceFactory = createOnlineSource(audio.headers, interceptor, audio.url)
                 DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(mediaItem)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to create audio source for ${audio.url}: ${e.message}")

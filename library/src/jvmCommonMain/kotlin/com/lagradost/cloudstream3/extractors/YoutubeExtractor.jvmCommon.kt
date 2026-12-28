@@ -6,7 +6,9 @@ import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorApi
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamType
 
@@ -15,6 +17,33 @@ actual open class YoutubeExtractor actual constructor() : ExtractorApi() {
     actual override val mainUrl = "https://www.youtube.com"
     actual override val name = "YouTube"
     actual override val requiresReferer = false
+
+    private fun headersForYouTubeStream(streamUrl: String): Map<String, String> {
+        val lower = streamUrl.lowercase()
+        val ua = when {
+            lower.contains("c=android_vr") ->
+                "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12; GB) gzip"
+            YoutubeParsingHelper.isVisionOsStreamingUrl(streamUrl) || lower.contains("visionos") ->
+                YoutubeParsingHelper.getVisionOsUserAgent(null)
+            YoutubeParsingHelper.isIosStreamingUrl(streamUrl) ->
+                YoutubeParsingHelper.getIosUserAgent(null)
+            YoutubeParsingHelper.isAndroidStreamingUrl(streamUrl) ->
+                YoutubeParsingHelper.getAndroidUserAgent(null)
+            else ->
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        }
+        val map = mutableMapOf("User-Agent" to ua)
+        if (YoutubeParsingHelper.isWebStreamingUrl(streamUrl) ||
+            YoutubeParsingHelper.isWebEmbeddedPlayerStreamingUrl(streamUrl)
+        ) {
+            map["Origin"] = mainUrl
+            map["Referer"] = mainUrl
+            map["Sec-Fetch-Dest"] = "empty"
+            map["Sec-Fetch-Mode"] = "cors"
+            map["Sec-Fetch-Site"] = "cross-site"
+        }
+        return map
+    }
 
     actual override suspend fun getUrl(
         url: String,
@@ -31,14 +60,16 @@ actual open class YoutubeExtractor actual constructor() : ExtractorApi() {
             || info.streamType == StreamType.POST_LIVE_STREAM
             || info.streamType == StreamType.POST_LIVE_AUDIO_STREAM
 
-        if (isLive && info.hlsUrl != null) {
+        if (isLive && !info.hlsUrl.isNullOrBlank()) {
+            val hls = info.hlsUrl
             callback(
                 newExtractorLink(
                     source = name,
                     name = "YouTube Live",
-                    url = info.hlsUrl
+                    url = hls
                 ) {
                     type = ExtractorLinkType.M3U8
+                    headers = headersForYouTubeStream(hls)
                 }
             )
         } else {
@@ -51,15 +82,34 @@ actual open class YoutubeExtractor actual constructor() : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
+        // VisionOS adaptive HLS manifest (added in NewPipeExtractor v0.26.3+ to bypass SABR 403/throttling).
+        // Emitted first so playback starts immediately with adaptive quality and zero HTTP 2004/403 errors.
+        val hlsManifest = info.hlsUrl
+        if (!hlsManifest.isNullOrBlank()) {
+            callback(
+                newExtractorLink(
+                    source = name,
+                    name = "YouTube HLS (Adaptive HD)",
+                    url = hlsManifest,
+                    type = ExtractorLinkType.M3U8
+                ) {
+                    quality = Qualities.P1080.value
+                    headers = headersForYouTubeStream(hlsManifest)
+                }
+            )
+        }
+
         val progressiveStreams = info.videoStreams.orEmpty().filter { !it.content.isNullOrBlank() }
         progressiveStreams.forEach { video ->
+            val streamUrl = video.content
             callback(
                 newExtractorLink(
                     source = name,
                     name = "YouTube Direct ${video.resolution ?: "${video.height}p"}",
-                    url = video.content
+                    url = streamUrl
                 ) {
                     quality = video.height
+                    headers = headersForYouTubeStream(streamUrl)
                 }
             )
         }
@@ -96,16 +146,22 @@ actual open class YoutubeExtractor actual constructor() : ExtractorApi() {
                 ).firstOrNull()
             }
             .take(3)
-            .map { newAudioFile(it.content) }
+            .map { audio ->
+                newAudioFile(audio.content) {
+                    this.headers = headersForYouTubeStream(audio.content)
+                }
+            }
 
         videoStreams.forEach { video ->
+            val streamUrl = video.content
             callback(
                 newExtractorLink(
                     source = name,
                     name = "YouTube ${normalizeCodec(video.codec)} ${video.resolution ?: "${video.height}p"}",
-                    url = video.content
+                    url = streamUrl
                 ) {
                     quality = video.height
+                    headers = headersForYouTubeStream(streamUrl)
                     audioTracks = dedupedAudioTracks
                 }
             )
