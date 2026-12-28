@@ -168,7 +168,7 @@ android {
         }
         create("prerelease") {
             dimension = "state"
-            applicationIdSuffix = ".prerelease"
+            applicationIdSuffix = ".yogeshbeta"
             if (signingConfigs.names.contains("prerelease")) {
                 signingConfig = signingConfigs.getByName("prerelease")
             } else if (file("release.jks").exists()) {

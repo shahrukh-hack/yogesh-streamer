@@ -41,7 +41,7 @@ object InAppUpdater {
     private const val GITHUB_USER_NAME = "shahrukh-hack"
     private const val GITHUB_REPO = "yogesh-streamer"
 
-    private const val PRERELEASE_PACKAGE_NAME = "com.lagradost.cloudstream3.prerelease"
+    private const val PRERELEASE_PACKAGE_NAME = "com.lagradost.cloudstream3.yogeshbeta"
     private const val LOG_TAG = "InAppUpdater"
 
     @Serializable
@@ -159,26 +159,63 @@ object InAppUpdater {
             app.get(releaseUrl, headers = headers).text
         ).toList()
 
-        val found = response.lastOrNull { rel ->
+        val found = response.firstOrNull { rel ->
             rel.prerelease || rel.tagName == "pre-release"
+        } ?: return Update(false, null, null, null, null)
+
+        val versionRegex = Regex("""(\d+)\.(\d+)\.(\d+)""")
+        fun parseVersionScore(text: String?): Int {
+            val match = text?.let { versionRegex.find(it) } ?: return 0
+            return match.groupValues[1].toInt() * 100_000_000 +
+                match.groupValues[2].toInt() * 10_000 +
+                match.groupValues[3].toInt()
         }
 
-        val foundAsset = found?.assets?.filter { it ->
-            it.contentType == "application/vnd.android.package-archive"
-        }?.getOrNull(0)
-
-        if (foundAsset == null) {
-            return Update(false, null, null, null, null)
+        // Always pick the highest-versioned APK asset instead of blindly taking assets[0]
+        val apkAssets = found.assets.filter {
+            it.name.endsWith(".apk", ignoreCase = true) ||
+                it.contentType == "application/vnd.android.package-archive"
         }
+        val foundAsset = apkAssets.maxByOrNull { parseVersionScore(it.name) }
+            ?: return Update(false, null, null, null, null)
 
-        val tagResponse = parseJson<GithubTag>(app.get(tagUrl, headers = headers).text)
-        val updateCommitHash = tagResponse.githubObject.sha.trim().take(7)
-        Log.d(LOG_TAG, "Fetched GitHub tag: $updateCommitHash")
+        val remoteVersionScore = parseVersionScore(foundAsset.name)
+        val remoteVersionText = versionRegex.find(foundAsset.name)?.value
+        val currentVersionName = packageName?.let {
+            safe { packageManager.getPackageInfo(it, 0)?.versionName }
+        }
+        val currentVersionScore = parseVersionScore(currentVersionName)
+
+        val updateCommitHash = try {
+            parseJson<GithubTag>(app.get(tagUrl, headers = headers).text).githubObject.sha.trim().take(7)
+        } catch (_: Exception) {
+            null
+        }
+        Log.d(
+            LOG_TAG,
+            "Beta update check: local=$currentVersionName($currentVersionScore, ${currentCommitHash()}), remote=${foundAsset.name}($remoteVersionScore, $updateCommitHash)"
+        )
+
+        val shouldUpdate = when {
+            foundAsset.browserDownloadUrl.isBlank() -> false
+            remoteVersionScore > 0 && currentVersionScore > 0 -> {
+                // Never downgrade if local beta is already newer than remote asset
+                if (remoteVersionScore > currentVersionScore) {
+                    true
+                } else if (remoteVersionScore == currentVersionScore && !updateCommitHash.isNullOrBlank()) {
+                    currentCommitHash() != updateCommitHash
+                } else {
+                    false
+                }
+            }
+            !updateCommitHash.isNullOrBlank() -> currentCommitHash() != updateCommitHash
+            else -> false
+        }
 
         return Update(
-            currentCommitHash() != updateCommitHash,
+            shouldUpdate,
             foundAsset.browserDownloadUrl,
-            updateCommitHash,
+            remoteVersionText ?: updateCommitHash,
             found.body,
             found.nodeId
         )
