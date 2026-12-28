@@ -680,6 +680,9 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
         }
         afterPluginsLoadedEvent += ::onAllPluginsLoaded
         setActivityInstance(this)
+        ioSafe {
+            PluginManager.maybeRunPeriodicPluginUpdate(this@MainActivity)
+        }
         try {
             if (isCastApiAvailable()) {
                 mSessionManager?.addSessionManagerListener(mSessionManagerListener)

@@ -169,19 +169,35 @@ object RepositoryManager {
         } else null
     }
 
-    suspend fun parseRepository(url: String): Repository? {
+    suspend fun parseRepository(url: String, bypassCache: Boolean = false): Repository? {
         return safeAsync {
             // Take manifestVersion and such into account later
-            app.get(convertRawGitUrl(url), cacheTime = 5, cacheUnit = TimeUnit.MINUTES)
-                .parsedSafe<Repository>()
+            val req = if (bypassCache) {
+                app.get(
+                    convertRawGitUrl(url),
+                    headers = mapOf("Cache-Control" to "no-cache"),
+                    cacheTime = 0
+                )
+            } else {
+                app.get(convertRawGitUrl(url), cacheTime = 5, cacheUnit = TimeUnit.MINUTES)
+            }
+            req.parsedSafe<Repository>()
         }
     }
 
-    private suspend fun parsePlugins(pluginUrls: String): List<SitePlugin> {
+    private suspend fun parsePlugins(pluginUrls: String, bypassCache: Boolean = false): List<SitePlugin> {
         // Take manifestVersion and such into account later
         return try {
-            app.get(convertRawGitUrl(pluginUrls), cacheTime = 5, cacheUnit = TimeUnit.MINUTES)
-                .parsed<Array<SitePlugin>>().toList()
+            val req = if (bypassCache) {
+                app.get(
+                    convertRawGitUrl(pluginUrls),
+                    headers = mapOf("Cache-Control" to "no-cache"),
+                    cacheTime = 0
+                )
+            } else {
+                app.get(convertRawGitUrl(pluginUrls), cacheTime = 5, cacheUnit = TimeUnit.MINUTES)
+            }
+            req.parsed<Array<SitePlugin>>().toList()
         } catch (t: Throwable) {
             logError(t)
             emptyList()
@@ -191,10 +207,13 @@ object RepositoryManager {
     /**
      * Gets all plugins from repositories and pairs them with the repository url
      */
-    suspend fun getRepoPlugins(repositoryData: RepositoryData): List<PluginWrapper>? {
-        val repo = parseRepository(repositoryData.url) ?: return null
+    suspend fun getRepoPlugins(
+        repositoryData: RepositoryData,
+        bypassCache: Boolean = false
+    ): List<PluginWrapper>? {
+        val repo = parseRepository(repositoryData.url, bypassCache) ?: return null
         val list = repo.pluginLists.amap { url ->
-            parsePlugins(url).map {
+            parsePlugins(url, bypassCache).map {
                 PluginWrapper(repo, repositoryData, it)
             }
         }.flatten()
@@ -214,11 +233,15 @@ object RepositoryManager {
             // Prevent corrupting the plugin file if the operation fails
             val tempFile = File.createTempFile(file.name, ".tmp", context.cacheDir)
 
-            val body = app.get(convertRawGitUrl(pluginUrl)).okhttpResponse.body
+            val body = app.get(
+                convertRawGitUrl(pluginUrl),
+                headers = mapOf("Cache-Control" to "no-cache"),
+                cacheTime = 0
+            ).okhttpResponse.body
 
-            body.byteStream().use { body ->
-                tempFile.outputStream().use { fileSteam ->
-                    body.copyTo(fileSteam)
+            body.byteStream().use { bodyStream ->
+                tempFile.outputStream().use { fileStream ->
+                    bodyStream.copyTo(fileStream)
                 }
             }
 
@@ -227,6 +250,20 @@ object RepositoryManager {
                 if (expectedFileHash != downloadHash) {
                     tempFile.delete()
                     throw IllegalStateException("Extension hash mismatch when validating '${file.name}'! Expected: '$expectedFileHash', got: '$downloadHash'.")
+                }
+            }
+
+            // On Android 14+, existing .cs3 files are marked read-only (0444) by loadPlugin().
+            // Explicitly make writable & delete before moving the new file so OTA replacement never fails.
+            if (file.exists()) {
+                file.setWritable(true)
+                file.delete()
+            }
+            // Clear stale ART oat files for this specific plugin (safe during parallel updates)
+            val stem = file.nameWithoutExtension
+            File(parentDir, "oat").takeIf { it.isDirectory }?.walkTopDown()?.forEach { oatFile ->
+                if (oatFile.isFile && oatFile.nameWithoutExtension == stem) {
+                    oatFile.delete()
                 }
             }
 
@@ -239,11 +276,16 @@ object RepositoryManager {
                     StandardCopyOption.ATOMIC_MOVE
                 )
             } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(
-                    tempFile.toPath(),
-                    file.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING
-                )
+                try {
+                    Files.move(
+                        tempFile.toPath(),
+                        file.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING
+                    )
+                } catch (_: Exception) {
+                    tempFile.copyTo(file, overwrite = true)
+                    tempFile.delete()
+                }
             }
 
             file

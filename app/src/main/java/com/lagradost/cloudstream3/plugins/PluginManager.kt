@@ -21,6 +21,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.preference.PreferenceManager
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.APIHolder.removePluginMapping
@@ -243,6 +244,26 @@ object PluginManager {
         val isOutdated =
             onlineData.plugin.version > savedData.version || onlineData.plugin.version == PLUGIN_VERSION_ALWAYS_UPDATE
         val isDisabled = onlineData.plugin.status == PROVIDER_STATUS_DOWN
+
+        /**
+         * Returns true when the local file is missing/empty, its SHA-256 differs from the remote
+         * build (catches daily re-synced/neutralized plugins even when version didn't increment),
+         * or (when no remote hash is advertised) the remote version is newer.
+         * Returning false when SHA-256 matches prevents redundant re-downloads if manifest vs repo
+         * versions ever differ on identical bytes.
+         */
+        fun needsUpdate(): Boolean {
+            val localFile = File(savedData.filePath)
+            if (!localFile.exists() || localFile.length() == 0L) return true
+            val remoteHash = onlineData.plugin.fileHash
+            if (!remoteHash.isNullOrBlank()) {
+                val localHash = safe { RepositoryManager.sha256(localFile) }
+                if (localHash != null) {
+                    return !localHash.equals(remoteHash, ignoreCase = true)
+                }
+            }
+            return isOutdated
+        }
 
         fun validOnlineData(context: Context): Boolean {
             val expectedOnlinePath = getPluginPath(
@@ -470,6 +491,96 @@ object PluginManager {
      * DO NOT USE THIS IN A PLUGIN! It may case an infinite recursive loop lagging or crashing everyone's devices.
      * If you use it from a plugin, do not expect a stable jvmName, SO DO NOT USE IT!
      */
+    @Volatile
+    private var lastAutoUpdateCheckMs: Long = 0L
+
+    @Volatile
+    private var isAutoUpdateRunning: Boolean = false
+
+    private const val AUTO_UPDATE_INTERVAL_MS = 6L * 60L * 60L * 1000L // 6 hours
+
+    /**
+     * Runs a background OTA check if at least 6 hours have passed since the last check
+     * (handles Android TV / FireStick devices where the app stays alive in memory for days).
+     */
+    suspend fun maybeRunPeriodicPluginUpdate(activity: Activity) {
+        if (!loadedOnlinePlugins || isAutoUpdateRunning) return
+        val now = System.currentTimeMillis()
+        if (now - lastAutoUpdateCheckMs < AUTO_UPDATE_INTERVAL_MS) return
+
+        val settingsManager = PreferenceManager.getDefaultSharedPreferences(activity)
+        val autoUpdateEnabled = settingsManager.getBoolean(
+            activity.getString(R.string.auto_update_plugins_key),
+            true
+        )
+        if (!autoUpdateEnabled) return
+
+        runOnlinePluginUpdateCheck(activity)
+    }
+
+    private suspend fun runOnlinePluginUpdateCheck(activity: Activity) {
+        if (isAutoUpdateRunning) return
+        isAutoUpdateRunning = true
+        try {
+            val urls = (getKey<Array<RepositoryData>>(REPOSITORIES_KEY)
+                ?: emptyArray()) + PREBUILT_REPOSITORIES
+
+            // Always bypass HTTP cache so daily synced builds from yogesh-streamer-plugins are seen immediately
+            val onlinePlugins = urls.toList().amap {
+                getRepoPlugins(it, bypassCache = true) ?: emptyList()
+            }.flatten().distinctBy { it.plugin.url }
+
+            // Iterates over all installed plugins, compares version & SHA-256 hash against remote repo
+            val outdatedPlugins = getPluginsOnline().map { savedData ->
+                onlinePlugins
+                    .filter { onlineData -> savedData.internalName == onlineData.plugin.internalName }
+                    .map { onlineData ->
+                        OnlinePluginData(savedData, onlineData)
+                    }.filter {
+                        it.validOnlineData(activity)
+                    }
+            }.flatten().distinctBy { it.onlineData.plugin.url }
+
+            val updatedPlugins = java.util.concurrent.CopyOnWriteArrayList<String>()
+
+            outdatedPlugins.amap { pluginData ->
+                if (pluginData.isDisabled) {
+                    unloadPlugin(pluginData.savedData.filePath)
+                } else if (pluginData.needsUpdate()) {
+                    downloadPlugin(
+                        activity,
+                        pluginData.onlineData.plugin.url,
+                        pluginData.onlineData.plugin.fileHash,
+                        pluginData.savedData.internalName,
+                        File(pluginData.savedData.filePath),
+                        true
+                    ).let { success ->
+                        if (success)
+                            updatedPlugins.add(pluginData.onlineData.plugin.name)
+                    }
+                }
+            }
+
+            lastAutoUpdateCheckMs = System.currentTimeMillis()
+
+            if (updatedPlugins.isNotEmpty()) {
+                Log.i(TAG, "Auto-updated ${updatedPlugins.size} plugins: $updatedPlugins")
+                main {
+                    val uitext = txt(R.string.plugins_updated, updatedPlugins.size)
+                    createNotification(activity, uitext, updatedPlugins)
+                }
+                afterPluginsLoadedEvent.invoke(true)
+                com.lagradost.cloudstream3.MainActivity.reloadHomeEvent.invoke(true)
+            } else {
+                afterPluginsLoadedEvent.invoke(false)
+            }
+        } catch (t: Throwable) {
+            logError(t)
+        } finally {
+            isAutoUpdateRunning = false
+        }
+    }
+
     @Suppress("FunctionName")
     @InternalAPI
     @Throws
@@ -480,62 +591,9 @@ object PluginManager {
         ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(activity)
         afterPluginsLoadedEvent.invoke(false)
 
-        val urls = (getKey<Array<RepositoryData>>(REPOSITORIES_KEY)
-            ?: emptyArray()) + PREBUILT_REPOSITORIES
+        runOnlinePluginUpdateCheck(activity)
 
-        val onlinePlugins = urls.toList().amap {
-            getRepoPlugins(it) ?: emptyList()
-        }.flatten().distinctBy { it.plugin.url }
-
-        // Iterates over all offline plugins, compares to remote repo and returns the plugins which are outdated
-        val outdatedPlugins = getPluginsOnline().map { savedData ->
-            onlinePlugins
-                .filter { onlineData -> savedData.internalName == onlineData.plugin.internalName }
-                .map { onlineData ->
-                    OnlinePluginData(savedData, onlineData)
-                }.filter {
-                    it.validOnlineData(activity)
-                }
-        }.flatten().distinctBy { it.onlineData.plugin.url }
-
-        debugPrint {
-            "Outdated plugins: ${outdatedPlugins.filter { it.isOutdated }}"
-        }
-
-        val updatedPlugins = mutableListOf<String>()
-
-        outdatedPlugins.amap { pluginData ->
-            if (pluginData.isDisabled) {
-                //updatedPlugins.add(activity.getString(R.string.single_plugin_disabled, pluginData.onlineData.second.name))
-                unloadPlugin(pluginData.savedData.filePath)
-            } else if (pluginData.isOutdated) {
-                downloadPlugin(
-                    activity,
-                    pluginData.onlineData.plugin.url,
-                    pluginData.onlineData.plugin.fileHash,
-                    pluginData.savedData.internalName,
-                    File(pluginData.savedData.filePath),
-                    true
-                ).let { success ->
-                    if (success)
-                        updatedPlugins.add(pluginData.onlineData.plugin.name)
-                }
-            }
-        }
-
-        main {
-            val uitext = txt(R.string.plugins_updated, updatedPlugins.size)
-            createNotification(activity, uitext, updatedPlugins)
-            /*val navBadge = (activity as MainActivity).binding?.navRailView?.getOrCreateBadge(R.id.navigation_settings)
-            navBadge?.isVisible = true
-            navBadge?.number = 5*/
-        }
-
-        // ioSafe {
         loadedOnlinePlugins = true
-        afterPluginsLoadedEvent.invoke(false)
-        // }
-
         Log.i(TAG, "Plugin update done!")
     }
 
@@ -1055,7 +1113,7 @@ object PluginManager {
         val urls = (getKey<Array<RepositoryData>>(REPOSITORIES_KEY)
             ?: emptyArray()) + PREBUILT_REPOSITORIES
         val onlinePlugins = urls.toList().amap {
-            getRepoPlugins(it) ?: emptyList()
+            getRepoPlugins(it, bypassCache = true) ?: emptyList()
         }.flatten().distinctBy { it.plugin.url }
 
         val allPlugins = getPluginsOnline().flatMap { savedData ->
@@ -1066,7 +1124,7 @@ object PluginManager {
                 }
         }.distinctBy { it.onlineData.plugin.url }
 
-        val updatedPlugins = mutableListOf<String>()
+        val updatedPlugins = java.util.concurrent.CopyOnWriteArrayList<String>()
 
         allPlugins.amap { pluginData ->
             if (pluginData.isDisabled) {
@@ -1077,8 +1135,6 @@ object PluginManager {
                 unloadPlugin(pluginData.savedData.filePath)
             } else {
                 val existingFile = File(pluginData.savedData.filePath)
-                if (existingFile.exists()) existingFile.delete()
-
                 if (downloadPlugin(
                         activity,
                         pluginData.onlineData.plugin.url,
@@ -1109,8 +1165,14 @@ object PluginManager {
             }
         }
 
+        lastAutoUpdateCheckMs = System.currentTimeMillis()
         loadedOnlinePlugins = true
-        afterPluginsLoadedEvent.invoke(false)
+        if (updatedPlugins.isNotEmpty()) {
+            afterPluginsLoadedEvent.invoke(true)
+            com.lagradost.cloudstream3.MainActivity.reloadHomeEvent.invoke(true)
+        } else {
+            afterPluginsLoadedEvent.invoke(false)
+        }
 
         Log.i("PluginManager", "Plugin update done!")
     }
