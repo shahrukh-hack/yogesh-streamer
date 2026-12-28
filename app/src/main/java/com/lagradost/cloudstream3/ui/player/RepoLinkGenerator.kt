@@ -4,11 +4,17 @@ import android.util.Log
 import com.lagradost.cloudstream3.APIHolder.getApiFromNameNull
 import com.lagradost.cloudstream3.APIHolder.unixTime
 import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.isLiveStream
 import com.lagradost.cloudstream3.ui.APIRepository
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.utils.AppContextUtils.html
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -29,6 +35,40 @@ class RepoLinkGenerator(
         const val TAG = "RepoLink"
         val cache: HashMap<Pair<String, Int>, Cache> =
             hashMapOf()
+
+        private fun isLiveOrEphemeralSource(apiName: String, tvType: TvType): Boolean {
+            if (tvType.isLiveStream()) return true
+            val n = apiName.lowercase()
+            return n.contains("cric") || n.contains("sport") || n.contains("sktech") ||
+                n.contains("jio") || n.contains("daddy") || n.contains("elite") ||
+                n.contains("publicsports") || n.contains("fancode") || n.contains("iptv")
+        }
+
+        private fun isYouTubeSource(apiName: String): Boolean {
+            val n = apiName.lowercase()
+            return n.contains("youtube") || n.contains("smarttube")
+        }
+
+        private fun normalizeTitle(raw: String): String {
+            return raw.lowercase()
+                .replace(Regex("\\(\\d{4}\\)"), "")
+                .replace(Regex("[^a-z0-9\\s]"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+        }
+
+        private fun isTitleMatch(query: String, candidate: String): Boolean {
+            val q = normalizeTitle(query)
+            val c = normalizeTitle(candidate)
+            if (q.isEmpty() || c.isEmpty()) return false
+            if (q == c) return true
+            if (q.length >= 4 && (c.contains(q) || q.contains(c))) return true
+            val qWords = q.split(" ").filter { it.length >= 3 }.toSet()
+            val cWords = c.split(" ").filter { it.length >= 3 }.toSet()
+            if (qWords.isEmpty() || cWords.isEmpty()) return false
+            val overlap = qWords.intersect(cWords).size
+            return overlap * 2 >= qWords.size && overlap >= minOf(2, qWords.size)
+        }
     }
 
     override val hasCache = true
@@ -49,6 +89,7 @@ class RepoLinkGenerator(
         isCasting: Boolean,
     ): Boolean {
         val current = videos.getOrNull(offset) ?: return false
+        val isLiveSource = isLiveOrEphemeralSource(current.apiName, current.tvType)
 
         val currentCache = synchronized(cache) {
             cache[current.apiName to current.id] ?: Cache(
@@ -69,8 +110,10 @@ class RepoLinkGenerator(
         val lastCountedSuffix = ConcurrentHashMap<String, AtomicInteger>()
 
         synchronized(currentCache) {
+            // Never serve stale 20-minute cached tokens for Live Sports / IPTV streams
+            val cacheTtlSeconds = if (isLiveSource) 0L else 60L * 20L
             val outdatedCache =
-                unixTime - currentCache.lastCachedTimestamp > 60 * 20 // 20 minutes
+                isLiveSource || (unixTime - currentCache.lastCachedTimestamp > cacheTtlSeconds)
 
             if (outdatedCache || clearCache) {
                 currentCache.linkCache.clear()
@@ -143,74 +186,93 @@ class RepoLinkGenerator(
                         if (sourceTypes.contains(link.type)) {
                             callback(Pair(link, null))
                         }
-
-                        currentCache.linkCache.add(link)
                         currentCache.lastCachedTimestamp = unixTime
                     }
                 }
             }
         )
 
-        if (currentCache.linkCache.isEmpty()) {
+        val shouldRunCrossProviderFallback =
+            currentCache.linkCache.isEmpty() && !isLiveSource && !isYouTubeSource(current.apiName)
+
+        if (shouldRunCrossProviderFallback) {
             val titleToSearch = page?.name ?: current.headerName ?: current.name
             if (!titleToSearch.isNullOrBlank()) {
-                Log.i(TAG, "No links from ${current.apiName}. Triggering Smart Cross-Provider Fallback for: $titleToSearch")
+                Log.i(TAG, "No links from ${current.apiName}. Triggering parallel Cross-Provider Fallback for: $titleToSearch")
                 try {
-                    val otherApis = com.lagradost.cloudstream3.APIHolder.apis.filter { it.name != current.apiName }
-                    for (api in otherApis.take(6)) {
-                        if (currentCache.linkCache.isNotEmpty()) break
-                        try {
-                            val searchResults = APIRepository(api).search(titleToSearch, 1)
-                            val bestMatch = (searchResults as? com.lagradost.cloudstream3.mvvm.Resource.Success)?.value?.items?.firstOrNull() ?: continue
-                            val loadRes = (APIRepository(api).load(bestMatch.url) as? com.lagradost.cloudstream3.mvvm.Resource.Success)?.value
-                            val episodeData = when (loadRes) {
-                                is com.lagradost.cloudstream3.MovieLoadResponse -> loadRes.dataUrl
-                                is com.lagradost.cloudstream3.TvSeriesLoadResponse -> {
-                                    val targetEp = current.episode ?: 1
-                                    val targetSeason = current.season ?: 1
-                                    loadRes.episodes.firstOrNull { it.episode == targetEp && (it.season == targetSeason || targetSeason == 1) }?.data
-                                        ?: loadRes.episodes.firstOrNull()?.data
-                                }
-                                is com.lagradost.cloudstream3.AnimeLoadResponse -> {
-                                    val targetEp = current.episode ?: 1
-                                    loadRes.episodes.values.flatten().firstOrNull { it.episode == targetEp }?.data
-                                        ?: loadRes.episodes.values.flatten().firstOrNull()?.data
-                                }
-                                else -> null
-                            }
-                            if (!episodeData.isNullOrBlank()) {
-                                Log.i(TAG, "Fallback found working source on ${api.name}! Extracting links...")
-                                APIRepository(api).loadLinks(
-                                    episodeData,
-                                    isCasting = isCasting,
-                                    subtitleCallback = { file ->
-                                        val correctFile = PlayerSubtitleHelper.getSubtitleData(file)
-                                        if (correctFile.url.isNotBlank() && currentSubsUrls.add(correctFile.url)) {
-                                            val nameDecoded = correctFile.originalName.html().toString().trim()
-                                            val suffixCount = lastCountedSuffix.getOrPut(nameDecoded) { AtomicInteger(0) }.incrementAndGet()
-                                            val updatedFile = correctFile.copy(originalName = nameDecoded, nameSuffix = "$suffixCount")
-                                            synchronized(currentCache) {
-                                                if (currentCache.subtitleCache.add(updatedFile)) {
-                                                    subtitleCallback(updatedFile)
-                                                }
-                                            }
+                    val candidateApis = com.lagradost.cloudstream3.APIHolder.apis.filter { api ->
+                        api.name != current.apiName &&
+                            !isLiveOrEphemeralSource(api.name, TvType.Movie) &&
+                            !isYouTubeSource(api.name) &&
+                            api.supportedTypes.contains(current.tvType)
+                    }.take(6)
+
+                    coroutineScope {
+                        candidateApis.forEach { api ->
+                            launch(Dispatchers.IO) {
+                                if (synchronized(currentCache) { currentCache.linkCache.isNotEmpty() }) return@launch
+                                try {
+                                    withTimeoutOrNull(4_500L) {
+                                        val searchResults = APIRepository(api).search(titleToSearch, 1)
+                                        val items = (searchResults as? com.lagradost.cloudstream3.mvvm.Resource.Success)?.value?.items
+                                            ?: return@withTimeoutOrNull
+                                        val bestMatch = items.firstOrNull { isTitleMatch(titleToSearch, it.name) }
+                                            ?: return@withTimeoutOrNull
+                                        if (synchronized(currentCache) { currentCache.linkCache.isNotEmpty() }) {
+                                            return@withTimeoutOrNull
                                         }
-                                    },
-                                    callback = { link ->
-                                        if (link.url.isNotBlank() && currentLinksUrls.add(link.url)) {
-                                            synchronized(currentCache) {
-                                                if (currentCache.linkCache.add(link)) {
-                                                    if (sourceTypes.contains(link.type)) {
-                                                        callback(Pair(link, null))
+                                        val loadRes = (APIRepository(api).load(bestMatch.url) as? com.lagradost.cloudstream3.mvvm.Resource.Success)?.value
+                                        val episodeData = when (loadRes) {
+                                            is com.lagradost.cloudstream3.MovieLoadResponse -> loadRes.dataUrl
+                                            is com.lagradost.cloudstream3.TvSeriesLoadResponse -> {
+                                                val targetEp = current.episode ?: 1
+                                                val targetSeason = current.season ?: 1
+                                                loadRes.episodes.firstOrNull { it.episode == targetEp && (it.season == targetSeason || targetSeason == 1) }?.data
+                                                    ?: loadRes.episodes.firstOrNull()?.data
+                                            }
+                                            is com.lagradost.cloudstream3.AnimeLoadResponse -> {
+                                                val targetEp = current.episode ?: 1
+                                                loadRes.episodes.values.flatten().firstOrNull { it.episode == targetEp }?.data
+                                                    ?: loadRes.episodes.values.flatten().firstOrNull()?.data
+                                            }
+                                            else -> null
+                                        }
+                                        if (!episodeData.isNullOrBlank()) {
+                                            Log.i(TAG, "Fallback matched '${bestMatch.name}' on ${api.name}! Extracting links...")
+                                            APIRepository(api).loadLinks(
+                                                episodeData,
+                                                isCasting = isCasting,
+                                                subtitleCallback = { file ->
+                                                    val correctFile = PlayerSubtitleHelper.getSubtitleData(file)
+                                                    if (correctFile.url.isNotBlank() && currentSubsUrls.add(correctFile.url)) {
+                                                        val nameDecoded = correctFile.originalName.html().toString().trim()
+                                                        val suffixCount = lastCountedSuffix.getOrPut(nameDecoded) { AtomicInteger(0) }.incrementAndGet()
+                                                        val updatedFile = correctFile.copy(originalName = nameDecoded, nameSuffix = "$suffixCount")
+                                                        synchronized(currentCache) {
+                                                            if (currentCache.subtitleCache.add(updatedFile)) {
+                                                                subtitleCallback(updatedFile)
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                callback = { link ->
+                                                    if (link.url.isNotBlank() && currentLinksUrls.add(link.url)) {
+                                                        synchronized(currentCache) {
+                                                            if (currentCache.linkCache.add(link)) {
+                                                                if (sourceTypes.contains(link.type)) {
+                                                                    callback(Pair(link, null))
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
-                                            }
+                                            )
                                         }
                                     }
-                                )
+                                } catch (e: Exception) {
+                                    Log.d(TAG, "Fallback check on ${api.name} failed: ${e.message}")
+                                }
                             }
-                        } catch (e: Exception) {
-                            Log.d(TAG, "Fallback check on ${api.name} failed: ${e.message}")
                         }
                     }
                 } catch (e: Exception) {
@@ -220,7 +282,7 @@ class RepoLinkGenerator(
         }
 
         synchronized(currentCache) {
-            currentCache.saturated = currentCache.linkCache.isNotEmpty()
+            currentCache.saturated = !isLiveSource && currentCache.linkCache.isNotEmpty()
             currentCache.lastCachedTimestamp = unixTime
         }
 

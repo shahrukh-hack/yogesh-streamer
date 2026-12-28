@@ -264,7 +264,16 @@ object QualityDataHelper {
             0
         }
 
-        return qualityPriority + sourcePriority + fastStreamBonus
+        // Prefer hardware-accelerated H.264 over software-heavy AV1 on TV/FireStick chipsets
+        val nameUpper = linkData?.name?.uppercase() ?: ""
+        val codecBonus = when {
+            nameUpper.contains("H264") || nameUpper.contains("AVC") -> 6
+            nameUpper.contains("VP9") -> 2
+            nameUpper.contains("AV1") -> -4
+            else -> 0
+        }
+
+        return qualityPriority + sourcePriority + fastStreamBonus + codecBonus
     }
 
     private fun closestQuality(target: Int?): Qualities {

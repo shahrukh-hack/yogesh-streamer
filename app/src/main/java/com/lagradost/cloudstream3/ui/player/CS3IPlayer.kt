@@ -61,6 +61,7 @@ import androidx.media3.exoplayer.drm.DefaultDrmSessionManager
 import androidx.media3.exoplayer.drm.FrameworkMediaDrm
 import androidx.media3.exoplayer.drm.HttpMediaDrmCallback
 import androidx.media3.exoplayer.drm.LocalMediaDrmCallback
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.hls.playlist.HlsPlaylistTracker
 import androidx.media3.exoplayer.source.ClippingMediaSource
 import androidx.media3.exoplayer.source.ConcatenatingMediaSource
@@ -73,6 +74,8 @@ import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.trackselection.TrackSelector
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.extractor.mp4.FragmentedMp4Extractor
 import androidx.media3.ui.SubtitleView
 import androidx.preference.PreferenceManager
@@ -96,6 +99,7 @@ import com.lagradost.cloudstream3.ui.player.live.LiveHelper
 import com.lagradost.cloudstream3.ui.player.live.PREFERRED_LIVE_OFFSET
 import com.lagradost.cloudstream3.ui.settings.Globals.EMULATOR
 import com.lagradost.cloudstream3.ui.settings.Globals.PHONE
+import com.lagradost.cloudstream3.ui.settings.Globals.TV
 import com.lagradost.cloudstream3.ui.settings.Globals.isLayout
 import com.lagradost.cloudstream3.ui.subtitles.SaveCaptionStyle
 import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.Companion.applyStyle
@@ -114,12 +118,16 @@ import com.lagradost.cloudstream3.utils.SubtitleHelper.fromTagToLanguageName
 import com.lagradost.cloudstream3.utils.WIDEVINE_DRM_UUID
 import com.lagradost.cloudstream3.utils.videoskip.VideoSkipStamp
 import kotlinx.coroutines.delay
+import okhttp3.ConnectionPool
 import okhttp3.Interceptor
+import okhttp3.OkHttpClient
 import org.chromium.net.CronetEngine
 import java.io.File
 import java.security.SecureRandom
 import java.util.UUID
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSession
@@ -187,6 +195,45 @@ class CS3IPlayer : IPlayer {
 
     /** If we want to play the audio only in the background when the app is not open */
     private var isAudioOnlyBackground = false
+
+    // Smart Live-Stall Recovery Watchdog: recovers frozen live IPTV/sports feeds or fails over to next mirror
+    private val stallWatchdogHandler = Handler(Looper.getMainLooper())
+    private var stallWatchdogRunnable: Runnable? = null
+    private var liveStallRecoveryAttempted = false
+
+    private fun cancelStallWatchdog() {
+        stallWatchdogRunnable?.let { stallWatchdogHandler.removeCallbacks(it) }
+        stallWatchdogRunnable = null
+    }
+
+    private fun scheduleStallWatchdog() {
+        cancelStallWatchdog()
+        val exo = exoPlayer ?: return
+        if (!exo.playWhenReady) return
+        if (!exo.isCurrentMediaItemDynamic && !isAdaptiveOrLiveStream(currentLink)) return
+
+        val runnable = Runnable {
+            val activeExo = exoPlayer ?: return@Runnable
+            if (activeExo.playbackState != Player.STATE_BUFFERING || !activeExo.playWhenReady) {
+                return@Runnable
+            }
+            if (!activeExo.isCurrentMediaItemDynamic) {
+                return@Runnable
+            }
+            if (!liveStallRecoveryAttempted) {
+                liveStallRecoveryAttempted = true
+                Log.w(TAG, "Live stream stalled in BUFFERING for ${LIVE_STALL_TIMEOUT_MS}ms; seeking to live edge")
+                activeExo.seekToDefaultPosition()
+                activeExo.prepare()
+                scheduleStallWatchdog()
+            } else {
+                Log.w(TAG, "Live stream still stalled after live-edge recovery; triggering mirror failover")
+                event(ErrorEvent(ErrorLoadingException("Live stream stalled — switching server")))
+            }
+        }
+        stallWatchdogRunnable = runnable
+        stallWatchdogHandler.postDelayed(runnable, LIVE_STALL_TIMEOUT_MS)
+    }
 
     /**
      * This is a way to combine the MediaItem and its duration for the concatenating MediaSource.
@@ -596,7 +643,8 @@ class CS3IPlayer : IPlayer {
         updatedTime()
 
         exoPlayer?.let { exo ->
-            playbackPosition = exo.currentPosition
+            // Avoid saving stale sliding-window positions for live streams so resume snaps to live edge
+            playbackPosition = if (exo.isCurrentMediaItemDynamic) TIME_UNSET else exo.currentPosition
             currentWindow = exo.currentMediaItemIndex
             isPlaying = exo.isPlaying
         }
@@ -604,6 +652,8 @@ class CS3IPlayer : IPlayer {
 
     private fun releasePlayer(saveTime: Boolean = true) {
         Log.i(TAG, "releasePlayer")
+        cancelStallWatchdog()
+        liveStallRecoveryAttempted = false
         eventLooperIndex += 1
         if (saveTime)
             updatedTime()
@@ -637,16 +687,17 @@ class CS3IPlayer : IPlayer {
     }
 
     private fun isBackgroundAudioEnabled(): Boolean {
+        val defaultValue = !isLayout(TV)
         return try {
             val ctx = activity ?: CloudStreamApp.context
             if (ctx != null) {
                 PreferenceManager.getDefaultSharedPreferences(ctx)
-                    .getBoolean(ctx.getString(R.string.background_audio_play_key), true)
+                    .getBoolean(ctx.getString(R.string.background_audio_play_key), defaultValue)
             } else {
-                true
+                defaultValue
             }
         } catch (e: Exception) {
-            true
+            defaultValue
         }
     }
 
@@ -689,6 +740,51 @@ class CS3IPlayer : IPlayer {
 
     companion object {
         private const val CRONET_TIMEOUT_MS = 15_000
+        private const val LIVE_TARGET_OFFSET_MS = 10_000L
+        private const val LIVE_STALL_TIMEOUT_MS = 12_000L
+
+        @Volatile
+        private var sslInitialized = false
+
+        /**
+         * Dedicated pooled OkHttpClient tuned for live HLS/DASH sports & high-bitrate streams
+         * (matches yogesh-streamer-multiplatform ExoPlayerActivity networking profile).
+         */
+        private val streamingOkHttpClient: OkHttpClient by lazy {
+            app.baseClient.newBuilder()
+                .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(25, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .retryOnConnectionFailure(true)
+                .build()
+        }
+
+        /** Shared bounded executor for CronetDataSource to prevent thread leaks on stream switches. */
+        private val cronetExecutor: ExecutorService by lazy {
+            Executors.newFixedThreadPool(4)
+        }
+
+        /** Resilient retry policy with capped 2s backoff for transient live sports segment drops. */
+        private val resilientLoadErrorPolicy: LoadErrorHandlingPolicy =
+            object : DefaultLoadErrorHandlingPolicy(5) {
+                override fun getRetryDelayMsFor(
+                    loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo
+                ): Long {
+                    val baseDelay = super.getRetryDelayMsFor(loadErrorInfo)
+                    if (baseDelay == TIME_UNSET) return TIME_UNSET
+                    return baseDelay.coerceAtMost(2_000L)
+                }
+            }
+
+        private fun isAdaptiveOrLiveStream(link: ExtractorLink?): Boolean {
+            if (link == null) return false
+            if (link.type == ExtractorLinkType.M3U8 || link.type == ExtractorLinkType.DASH) return true
+            if (link.isM3u8 || link.isDash) return true
+            val lowerUrl = link.url.lowercase()
+            return lowerUrl.contains(".m3u8") || lowerUrl.contains(".mpd")
+        }
 
         /**
          * Single shared engine, to minimize the overhead of maintaining many as:
@@ -766,17 +862,17 @@ class CS3IPlayer : IPlayer {
         /// Create a small factory for small things, no cache, no cronet
         private fun createOnlineSource(
             headers: Map<String, String>?,
-            interceptor: Interceptor?
+            interceptor: Interceptor?,
         ): HttpDataSource.Factory {
             val client = if (interceptor == null) {
-                app.baseClient
+                streamingOkHttpClient
             } else {
-                app.baseClient.newBuilder()
+                streamingOkHttpClient.newBuilder()
                     .addInterceptor(interceptor)
                     .build()
             }
-            val source = OkHttpDataSource.Factory(client).setUserAgent(USER_AGENT)
 
+            val source = OkHttpDataSource.Factory(client).setUserAgent(USER_AGENT)
             if (!headers.isNullOrEmpty()) {
                 source.setDefaultRequestProperties(headers)
             }
@@ -791,25 +887,29 @@ class CS3IPlayer : IPlayer {
 
             // https://gist.github.com/ShivamKumarJha/3c8398b47053ae05112d2a8f8b5de531
             return try {
-                val cacheDirectory = File(context.cacheDir, "CronetEngine")
-                cacheDirectory.deleteRecursively()
-                if (!cacheDirectory.exists()) {
-                    cacheDirectory.mkdirs()
-                }
-                CronetEngine.Builder(context)
+                val builder = CronetEngine.Builder(context)
                     .enableBrotli(true)
                     .enableHttp2(true)
-                    .enableQuic(true)
-                    .setStoragePath(cacheDirectory.absolutePath)
+                    .enableQuic(false) // Disabled to prevent UDP/QUIC stalls on IPTV & streaming CDNs
                     .setLibraryLoader(null)
-                    .enableHttpCache(CronetEngine.Builder.HTTP_CACHE_DISK, diskCacheSize)
-                    .build().also { buildEngine ->
-                        Log.d(
-                            TAG,
-                            "Created CronetEngine with cache at ${cacheDirectory.absolutePath}"
-                        )
-                        cronetEngine = buildEngine
+
+                if (diskCacheSize > 0L) {
+                    val cacheDirectory = File(context.cacheDir, "CronetEngine")
+                    cacheDirectory.deleteRecursively()
+                    if (!cacheDirectory.exists()) {
+                        cacheDirectory.mkdirs()
                     }
+                    builder
+                        .setStoragePath(cacheDirectory.absolutePath)
+                        .enableHttpCache(CronetEngine.Builder.HTTP_CACHE_DISK, diskCacheSize)
+                } else {
+                    builder.enableHttpCache(CronetEngine.Builder.HTTP_CACHE_IN_MEMORY, 1024L * 1024L)
+                }
+
+                builder.build().also { buildEngine ->
+                    Log.d(TAG, "Created CronetEngine (diskCacheSize=$diskCacheSize)")
+                    cronetEngine = buildEngine
+                }
             } catch (t: Throwable) {
                 logError(t)
                 // Something went wrong, so we use the backup okhttp
@@ -826,25 +926,25 @@ class CS3IPlayer : IPlayer {
                 it.key.equals("User-Agent", ignoreCase = true)
             }?.value ?: USER_AGENT
 
-            val source = if (interceptor == null) {
-                if (engine == null) {
-                    Log.d(TAG, "Using DefaultHttpDataSource for $link")
-                    OkHttpDataSource.Factory(app.baseClient).setUserAgent(userAgent)
+            val usePooledOkHttp = interceptor != null || engine == null || isAdaptiveOrLiveStream(link)
+            val source = if (usePooledOkHttp) {
+                Log.d(TAG, "Using pooled OkHttpDataSource for $link")
+                val client = if (interceptor != null) {
+                    streamingOkHttpClient.newBuilder()
+                        .addInterceptor(interceptor)
+                        .build()
                 } else {
-                    Log.d(TAG, "Using CronetDataSource for $link")
-                    CronetDataSource.Factory(engine, Executors.newSingleThreadExecutor())
-                        .setUserAgent(userAgent)
-                        .setConnectionTimeoutMs(CRONET_TIMEOUT_MS)
-                        .setReadTimeoutMs(CRONET_TIMEOUT_MS)
-                        .setResetTimeoutOnRedirects(true)
-                        .setHandleSetCookieRequests(true)
+                    streamingOkHttpClient
                 }
-            } else {
-                Log.d(TAG, "Using OkHttpDataSource for $link")
-                val client = app.baseClient.newBuilder()
-                    .addInterceptor(interceptor)
-                    .build()
                 OkHttpDataSource.Factory(client).setUserAgent(userAgent)
+            } else {
+                Log.d(TAG, "Using CronetDataSource for $link")
+                CronetDataSource.Factory(engine!!, cronetExecutor)
+                    .setUserAgent(userAgent)
+                    .setConnectionTimeoutMs(CRONET_TIMEOUT_MS)
+                    .setReadTimeoutMs(CRONET_TIMEOUT_MS)
+                    .setResetTimeoutOnRedirects(true)
+                    .setHandleSetCookieRequests(true)
             }
 
             // Do no include empty referer, if the provider wants those they can use the header map.
@@ -868,6 +968,7 @@ class CS3IPlayer : IPlayer {
         }
 
         private fun getCache(context: Context, cacheSize: Long): SimpleCache? {
+            if (cacheSize <= 0L) return null
             return try {
                 val databaseProvider = StandaloneDatabaseProvider(context)
                 SimpleCache(
@@ -885,9 +986,21 @@ class CS3IPlayer : IPlayer {
 
         private fun getMediaItemBuilder(mimeType: String):
                 MediaItem.Builder {
-            return MediaItem.Builder()
+            val builder = MediaItem.Builder()
                 //Replace needed for android 6.0.0  https://github.com/google/ExoPlayer/issues/5983
                 .setMimeType(mimeType)
+            if (mimeType == MimeTypes.APPLICATION_M3U8 || mimeType == MimeTypes.APPLICATION_MPD) {
+                builder.setLiveConfiguration(
+                    MediaItem.LiveConfiguration.Builder()
+                        .setTargetOffsetMs(LIVE_TARGET_OFFSET_MS)
+                        .setMinOffsetMs(5_000L)
+                        .setMaxOffsetMs(30_000L)
+                        .setMinPlaybackSpeed(0.97f)
+                        .setMaxPlaybackSpeed(1.03f)
+                        .build()
+                )
+            }
+            return builder
         }
 
         private fun getMediaItem(mimeType: String, uri: Uri): MediaItem {
@@ -904,6 +1017,7 @@ class CS3IPlayer : IPlayer {
                 // This will not force higher quality videos to fail
                 // but will make the m3u8 pick the correct preferred
                 .setMaxVideoSize(Int.MAX_VALUE, maxVideoHeight ?: Int.MAX_VALUE)
+                .setForceHighestSupportedBitrate(false)
                 .setPreferredAudioLanguage(null)
                 .build()
             return trackSelector
@@ -1109,13 +1223,15 @@ class CS3IPlayer : IPlayer {
          **/
         maxVideoHeight: Int? = null,
         /** External audio tracks to merge with the video */
-        audioSources: List<MediaSource> = emptyList()
+        audioSources: List<MediaSource> = emptyList(),
+        /** True for HLS/DASH adaptive or live streams */
+        isAdaptiveStream: Boolean = false
     ): ExoPlayer {
         val exoPlayerBuilder =
             ExoPlayer.Builder(context)
                 .setMediaSourceFactory(
                     DefaultMediaSourceFactory(context).setLiveTargetOffsetMs(
-                        PREFERRED_LIVE_OFFSET
+                        LIVE_TARGET_OFFSET_MS
                     )
                 )
                 .setLivePlaybackSpeedControl(
@@ -1288,21 +1404,22 @@ class CS3IPlayer : IPlayer {
                             }
                         )
                         .setBackBuffer(
-                            30000,
+                            if (isAdaptiveStream) 15_000 else 30_000,
                             true
                         )
+                        .setPrioritizeTimeOverSizeThresholds(true)
                         .setBufferDurationsMs(
-                            DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
+                            15_000, // Anti-buffering minBufferMs (tuned for live sports & HLS/DASH)
                             if (videoBufferMs <= 0) {
-                                DefaultLoadControl.DEFAULT_MAX_BUFFER_MS
+                                50_000 // maxBufferMs
                             } else {
                                 maxOf(
                                     videoBufferMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
-                                    DefaultLoadControl.DEFAULT_MIN_BUFFER_MS
+                                    15_000
                                 )
                             },
-                            1500, // Faster initial playback start (1.5s vs default 2.5s)
-                            DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
+                            1_500, // Fast initial playback start (1.5s)
+                            3_000  // Fast recovery after rebuffer (3s vs default 5s)
                         ).build()
                 )
 
@@ -1311,25 +1428,34 @@ class CS3IPlayer : IPlayer {
         val extractorFactor = UpdatedDefaultExtractorsFactory()
             .setFragmentedMp4ExtractorFlags(FragmentedMp4Extractor.FLAG_MERGE_FRAGMENTED_SIDX)
 
-        // Create an online connection with cache for all online sources
-        val dataSourceFactory = if (onlineSource == null) {
+        // Bypass disk SimpleCache for live/adaptive HLS & DASH streams and whenever disk cache is disabled (0 bytes)
+        // to prevent flash I/O thrashing and stale manifest reads on Android TV / FireStick.
+        val dataSourceFactory: DataSource.Factory? = if (onlineSource == null) {
             null
+        } else if (isAdaptiveStream || simpleCacheSize <= 0L) {
+            onlineSource
         } else {
             if (simpleCache == null)
                 simpleCache = getCache(context, simpleCacheSize)
 
-            val cacheFactory = CacheDataSource.Factory().apply {
-                simpleCache?.let { setCache(it) }
-                setUpstreamDataSourceFactory(onlineSource)
+            val activeCache = simpleCache
+            if (activeCache != null) {
+                CacheDataSource.Factory().apply {
+                    setCache(activeCache)
+                    setUpstreamDataSourceFactory(onlineSource)
+                }
+            } else {
+                onlineSource
             }
-            cacheFactory
         }
 
-        val defaultMediaSourceFactory = if (dataSourceFactory != null) {
+        val defaultMediaSourceFactory = (if (dataSourceFactory != null) {
             DefaultMediaSourceFactory(dataSourceFactory, extractorFactor)
         } else {
             DefaultMediaSourceFactory(context, extractorFactor)
-        }
+        })
+            .setLiveTargetOffsetMs(LIVE_TARGET_OFFSET_MS)
+            .setLoadErrorHandlingPolicy(resilientLoadErrorPolicy)
 
         // If there is only one item then treat it as normal, if multiple: concatenate the items.
         val videoMediaSource = if (mediaItemSlices.size == 1) {
@@ -1345,7 +1471,7 @@ class CS3IPlayer : IPlayer {
                             LocalMediaDrmCallback("{\"keys\":[{\"kty\":\"${drm.kty}\",\"k\":\"${drm.key}\",\"kid\":\"${drm.kid}\"}],\"type\":\"temporary\"}".toByteArray())
                         val manager = DefaultDrmSessionManager.Builder()
                             .setPlayClearSamplesWithoutKeys(true)
-                            .setMultiSession(false)
+                            .setMultiSession(true)
                             .setKeyRequestParameters(drm.keyRequestParameters)
                             .setUuidAndExoMediaDrmProvider(
                                 drm.uuid,
@@ -1354,6 +1480,7 @@ class CS3IPlayer : IPlayer {
                             .build(drmCallback)
 
                         DashMediaSource.Factory(client)
+                            .setLoadErrorHandlingPolicy(resilientLoadErrorPolicy)
                             .setDrmSessionManagerProvider { manager }
                             .createMediaSource(item.mediaItem)
                     }
@@ -1375,6 +1502,7 @@ class CS3IPlayer : IPlayer {
                             .build(drmCallback)
 
                         DashMediaSource.Factory(client)
+                            .setLoadErrorHandlingPolicy(resilientLoadErrorPolicy)
                             .setDrmSessionManagerProvider { manager }
                             .createMediaSource(item.mediaItem)
                     }
@@ -1388,7 +1516,15 @@ class CS3IPlayer : IPlayer {
                     }
                 }
             } ?: run {
-                defaultMediaSourceFactory.createMediaSource(item.mediaItem)
+                val isHls = item.mediaItem.localConfiguration?.mimeType == MimeTypes.APPLICATION_M3U8
+                if (isHls && dataSourceFactory != null) {
+                    HlsMediaSource.Factory(dataSourceFactory)
+                        .setAllowChunklessPreparation(true)
+                        .setLoadErrorHandlingPolicy(resilientLoadErrorPolicy)
+                        .createMediaSource(item.mediaItem)
+                } else {
+                    defaultMediaSourceFactory.createMediaSource(item.mediaItem)
+                }
             }
         } else {
             try {
@@ -1421,13 +1557,17 @@ class CS3IPlayer : IPlayer {
         }
         return exoPlayerBuilder.build().apply {
             setPlayWhenReady(playWhenReady)
-            seekTo(currentWindow, playbackPosition)
-            // Merge video, subtitles and external audio tracks
-            val allSources = listOf(videoMediaSource) + subSources + audioSources
-            setMediaSource(
-                MergingMediaSource(*allSources.toTypedArray()),
-                playbackPosition
-            )
+            if (playbackPosition != TIME_UNSET) {
+                seekTo(currentWindow, playbackPosition)
+            }
+            // Merge video, subtitles and external audio tracks only when external tracks exist
+            val finalSource = if (subSources.isEmpty() && audioSources.isEmpty()) {
+                videoMediaSource
+            } else {
+                val allSources = listOf(videoMediaSource) + subSources + audioSources
+                MergingMediaSource(*allSources.toTypedArray())
+            }
+            setMediaSource(finalSource, playbackPosition)
             setHandleAudioBecomingNoisy(true)
             setPlaybackSpeed(playBackSpeed)
             this.addAnalyticsListener(tracksAnalyticsListener)
@@ -1440,6 +1580,7 @@ class CS3IPlayer : IPlayer {
         subSources: List<SingleSampleMediaSource>,
         audioSources: List<MediaSource> = emptyList(),
         onlineSource: HttpDataSource.Factory? = null,
+        isAdaptiveStream: Boolean = false,
     ) {
         Log.i(TAG, "loadExo")
         val settingsManager = PreferenceManager.getDefaultSharedPreferences(context)
@@ -1467,6 +1608,7 @@ class CS3IPlayer : IPlayer {
                 maxVideoHeight = maxVideoHeight,
                 audioSources = audioSources,
                 onlineSource = onlineSource,
+                isAdaptiveStream = isAdaptiveStream,
             )
 
             event(PlayerAttachedEvent(exoPlayer))
@@ -1652,10 +1794,12 @@ class CS3IPlayer : IPlayer {
                     super.onPlaybackStateChanged(playbackState)
                     when (playbackState) {
                         Player.STATE_READY -> {
-
+                            liveStallRecoveryAttempted = false
+                            cancelStallWatchdog()
                         }
 
                         Player.STATE_ENDED -> {
+                            cancelStallWatchdog()
                             // Only play next episode if autoplay is on (default)
                             if (PreferenceManager.getDefaultSharedPreferences(context)
                                     ?.getBoolean(
@@ -1672,10 +1816,11 @@ class CS3IPlayer : IPlayer {
 
                         Player.STATE_BUFFERING -> {
                             updatedTime(source = PlayerEventSource.Player)
+                            scheduleStallWatchdog()
                         }
 
                         Player.STATE_IDLE -> {
-                            // IDLE
+                            cancelStallWatchdog()
                         }
 
                         else -> Unit
@@ -1948,8 +2093,8 @@ class CS3IPlayer : IPlayer {
 
             currentLink = link
 
-            if (ignoreSSL) {
-                // Disables ssl check
+            if (ignoreSSL && !sslInitialized) {
+                // Disables ssl check (initialized once instead of recreating SSLContext on main thread every load)
                 val sslContext: SSLContext = SSLContext.getInstance("TLS")
                 sslContext.init(null, arrayOf(SSLTrustManager()), SecureRandom())
                 sslContext.createSSLEngine()
@@ -1957,8 +2102,10 @@ class CS3IPlayer : IPlayer {
                     true
                 }
                 HttpsURLConnection.setDefaultSSLSocketFactory(sslContext.socketFactory)
+                sslInitialized = true
             }
 
+            val isAdaptiveStream = isAdaptiveOrLiveStream(link)
 
             val mediaItems = when (link) {
                 is ExtractorLinkPlayList -> link.playlist.map {
@@ -2001,7 +2148,7 @@ class CS3IPlayer : IPlayer {
             val onlineSourceFactory =
                 createVideoSource(
                     link = link,
-                    engine = tryCreateEngine(context, simpleCacheSize),
+                    engine = if (isAdaptiveStream) null else tryCreateEngine(context, simpleCacheSize),
                     interceptor = interceptor
                 )
 
@@ -2026,7 +2173,8 @@ class CS3IPlayer : IPlayer {
                 mediaSlices = mediaItems,
                 subSources = subSources,
                 audioSources = audioSources,
-                onlineSource = onlineSourceFactory
+                onlineSource = onlineSourceFactory,
+                isAdaptiveStream = isAdaptiveStream
             )
         } catch (t: Throwable) {
             Log.e(TAG, "loadOnlinePlayer error", t)

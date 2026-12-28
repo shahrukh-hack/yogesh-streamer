@@ -145,13 +145,46 @@ class YouTubeProvider : MainAPI() {
         for (marker in markers) {
             val startIdx = html.indexOf(marker)
             if (startIdx == -1) continue
-            val jsonStart = startIdx + marker.length
-            val scriptEnd = html.indexOf(";</script>", jsonStart)
-            if (scriptEnd > jsonStart) {
-                return html.substring(jsonStart, scriptEnd).trim()
+            val objStart = html.indexOf('{', startIdx + marker.length)
+            if (objStart == -1) continue
+
+            // Balanced JSON brace scanner handles extra JS statements in the same <script> tag
+            var depth = 0
+            var inString = false
+            var escaped = false
+            for (i in objStart until html.length) {
+                val ch = html[i]
+                if (inString) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (ch == '\\') {
+                        escaped = true
+                    } else if (ch == '"') {
+                        inString = false
+                    }
+                } else {
+                    when (ch) {
+                        '"' -> inString = true
+                        '{' -> depth++
+                        '}' -> {
+                            depth--
+                            if (depth == 0) {
+                                return html.substring(objStart, i + 1)
+                            }
+                        }
+                    }
+                }
             }
         }
         return null
+    }
+
+    private fun extractVideoId(url: String): String {
+        val regex = Regex(
+            "(?:youtu\\.be/|youtube(?:-nocookie)?\\.com/(?:.*v=|v/|u/\\w/|embed/|shorts/|live/))([\\w-]{11})"
+        )
+        return regex.find(url)?.groupValues?.get(1)
+            ?: url.substringAfter("watch?v=").substringBefore("&").substringAfter("youtu.be/").substringBefore("?")
     }
 
     private fun collectVideoRenderers(
@@ -213,7 +246,7 @@ class YouTubeProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
-        val videoId = url.substringAfter("watch?v=").substringBefore("&").substringAfter("youtu.be/").substringBefore("?")
+        val videoId = extractVideoId(url)
         var videoTitle = "YouTube Video"
         var authorName: String? = null
         var thumbUrl = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"

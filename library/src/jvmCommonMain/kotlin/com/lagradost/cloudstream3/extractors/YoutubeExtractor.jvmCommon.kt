@@ -51,7 +51,7 @@ actual open class YoutubeExtractor actual constructor() : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        val progressiveStreams = info.videoStreams.orEmpty()
+        val progressiveStreams = info.videoStreams.orEmpty().filter { !it.content.isNullOrBlank() }
         progressiveStreams.forEach { video ->
             callback(
                 newExtractorLink(
@@ -66,18 +66,38 @@ actual open class YoutubeExtractor actual constructor() : ExtractorApi() {
 
         // Prioritize hardware-accelerated H.264 (AVC) streams first, followed by VP9, and lastly AV1
         // to prevent 100% CPU software decoding spikes and buffering on Android TVs and FireSticks
-        val videoStreams = info.videoOnlyStreams.orEmpty().sortedWith(
-            compareByDescending<org.schabi.newpipe.extractor.stream.VideoStream> {
-                val c = it.codec?.lowercase() ?: ""
-                when {
-                    c.startsWith("avc1") || c.startsWith("h264") -> 3
-                    c.startsWith("vp9") -> 2
-                    c.startsWith("av01") -> 1
-                    else -> 0
-                }
-            }.thenByDescending { it.height }
-        )
-        val audioStreams = info.audioStreams.orEmpty()
+        val videoStreams = info.videoOnlyStreams.orEmpty()
+            .filter { !it.content.isNullOrBlank() }
+            .sortedWith(
+                compareByDescending<org.schabi.newpipe.extractor.stream.VideoStream> {
+                    val c = it.codec?.lowercase() ?: ""
+                    when {
+                        c.startsWith("avc1") || c.startsWith("h264") -> 3
+                        c.startsWith("vp9") -> 2
+                        c.startsWith("av01") -> 1
+                        else -> 0
+                    }
+                }.thenByDescending { it.height }
+            )
+
+        // Select only the single best audio stream per language (preferring hardware-friendly AAC/M4A)
+        // instead of merging 6-12 duplicate bitrate/codec variants into ExoPlayer simultaneously.
+        val dedupedAudioTracks = info.audioStreams.orEmpty()
+            .filter { !it.content.isNullOrBlank() }
+            .groupBy { it.audioLocale?.toLanguageTag() ?: "default" }
+            .values
+            .mapNotNull { group ->
+                group.sortedWith(
+                    compareByDescending<org.schabi.newpipe.extractor.stream.AudioStream> {
+                        val c = it.codec?.lowercase() ?: ""
+                        val mime = it.format?.mimeType?.lowercase() ?: ""
+                        if (c.contains("mp4a") || mime.contains("mp4")) 1 else 0
+                    }.thenByDescending { it.averageBitrate }
+                ).firstOrNull()
+            }
+            .take(3)
+            .map { newAudioFile(it.content) }
+
         videoStreams.forEach { video ->
             callback(
                 newExtractorLink(
@@ -86,20 +106,22 @@ actual open class YoutubeExtractor actual constructor() : ExtractorApi() {
                     url = video.content
                 ) {
                     quality = video.height
-                    audioTracks = audioStreams.map { newAudioFile(it.content) }
+                    audioTracks = dedupedAudioTracks
                 }
             )
         }
 
         info.subtitles.forEach { subtitle ->
-            subtitleCallback(
-                newSubtitleFile(
-                    lang = subtitle.displayLanguageName
-                        ?: subtitle.languageTag
-                        ?: "Unknown",
-                    url = subtitle.content
+            if (!subtitle.content.isNullOrBlank()) {
+                subtitleCallback(
+                    newSubtitleFile(
+                        lang = subtitle.displayLanguageName
+                            ?: subtitle.languageTag
+                            ?: "Unknown",
+                        url = subtitle.content
+                    )
                 )
-            )
+            }
         }
 
         return true

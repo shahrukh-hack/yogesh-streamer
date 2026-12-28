@@ -50,6 +50,7 @@ class YouTubeFragment : Fragment() {
     private var binding: FragmentYoutubeBinding? = null
     private var tubeAdapter: ParentItemAdapter? = null
     private var suggestionAdapter: YouTubeSuggestionAdapter? = null
+    private var homeFetchJob: Job? = null
     private var suggestionJob: Job? = null
     private var searchJob: Job? = null
     private var suppressSuggestionsOnce: Boolean = false
@@ -276,12 +277,13 @@ class YouTubeFragment : Fragment() {
     }
 
     private fun loadYouTubeContent(forceRefresh: Boolean = false) {
+        homeFetchJob?.cancel()
         if (forceRefresh || cachedYouTubeRows.isEmpty()) {
             binding?.youtubeLoading?.isVisible = true
             binding?.youtubeEmptyState?.isVisible = false
         }
 
-        lifecycleScope.launch(Dispatchers.IO) {
+        homeFetchJob = viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val nativeProvider = getNativeYouTubeProvider()
                 val ytProvider = APIHolder.allProviders.firstOrNull {
@@ -423,6 +425,7 @@ class YouTubeFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        homeFetchJob?.cancel()
         suggestionJob?.cancel()
         searchJob?.cancel()
         binding = null

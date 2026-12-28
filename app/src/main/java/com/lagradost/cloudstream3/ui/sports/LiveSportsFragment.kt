@@ -176,8 +176,9 @@ class LiveSportsFragment : Fragment() {
                 val jobs = sportsProviders.map { provider ->
                     launch(Dispatchers.IO) {
                         try {
-                            // 3.5s strict per-provider timeout guard: slow/hung servers will NEVER block the UI
-                            withTimeoutOrNull(3500L) {
+                            // 7s per-provider timeout guard: fast providers still render in ~300ms progressively
+                            // while slower sports servers (Cricify, SKTech, IPTV redirects) have time to complete
+                            withTimeoutOrNull(7000L) {
                                 val repo = APIRepository(provider)
                                 val data = repo.getMainPage(1, null)
                                 if (data is Resource.Success) {
