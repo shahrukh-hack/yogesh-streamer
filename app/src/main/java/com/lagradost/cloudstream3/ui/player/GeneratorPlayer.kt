@@ -1474,10 +1474,11 @@ class GeneratorPlayer : FullScreenPlayer() {
                     // selectTracksDialog = null
                 }
 
-                var audioIndexStart = currentAudioTracks.indexOfFirst { track ->
+                val audioIndexPlaying = currentAudioTracks.indexOfFirst { track ->
                     track.id == tracks.currentAudioTrack?.id &&
                             track.formatIndex == tracks.currentAudioTrack?.formatIndex
                 }.coerceAtLeast(0)
+                var audioIndexStart = audioIndexPlaying
 
                 val audioArrayAdapter =
                     ArrayAdapter<String>(ctx, R.layout.sort_bottom_single_choice)
@@ -1539,12 +1540,14 @@ class GeneratorPlayer : FullScreenPlayer() {
                 }
 
                 binding.applyBtt.setOnClickListener {
-                    val currentTrack = currentAudioTracks.getOrNull(audioIndexStart)
-                    player.setPreferredAudioTrack(
-                        currentTrack?.language,
-                        currentTrack?.id,
-                        currentTrack?.formatIndex,
-                    )
+                    if (audioIndexStart != audioIndexPlaying) {
+                        val currentTrack = currentAudioTracks.getOrNull(audioIndexStart)
+                        player.setPreferredAudioTrack(
+                            currentTrack?.language,
+                            currentTrack?.id,
+                            currentTrack?.formatIndex,
+                        )
+                    }
 
                     val currentVideo = currentVideoTracks.getOrNull(videoIndex)
                     val width = currentVideo?.width ?: NO_VALUE

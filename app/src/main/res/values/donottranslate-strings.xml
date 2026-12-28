@@ -140,6 +140,7 @@
     <string name="show_resolution_key">show_resolution</string>
     <string name="show_media_info_key">show_media_info</string>
     <string name="prefer_title_limit_key">prefer_title_limit</string>
+    <string name="tunneled_playback_key">player_tunneled_playback</string>
 
     <string name="legal_notice_text">Any legal issues regarding the content on this application
         should be taken up with the actual file hosts and providers themselves as we are not affiliated with them.

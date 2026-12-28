@@ -18,6 +18,7 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.conscrypt.Conscrypt
 import java.io.File
+import java.io.IOException
 import java.security.Security
 
 // Backwards compatible constructor, mark as deprecated later
@@ -41,8 +42,20 @@ fun buildDefaultClient(context: Context, ignoreSSL: Boolean = false): OkHttpClie
     safe { Security.insertProviderAt(Conscrypt.newProvider(), 1) }
     
     val settingsManager = PreferenceManager.getDefaultSharedPreferences(context)
-    val dns = settingsManager.getInt(context.getString(R.string.dns_pref), 0)
+    // Default to Cloudflare DNS-over-HTTPS (2) to bypass ISP blocks across India & Australia out of the box
+    val dns = settingsManager.getInt(context.getString(R.string.dns_pref), 2)
     val baseClient = OkHttpClient.Builder()
+        // First interceptor: convert any uncaught Throwable from extension interceptors into IOException
+        // so OkHttp propagates it safely to the caller instead of crashing the app thread.
+        .addInterceptor { chain ->
+            try {
+                chain.proceed(chain.request())
+            } catch (e: IOException) {
+                throw e
+            } catch (t: Throwable) {
+                throw IOException(t)
+            }
+        }
         .followRedirects(true)
         .followSslRedirects(true)
         .addInterceptor { chain ->

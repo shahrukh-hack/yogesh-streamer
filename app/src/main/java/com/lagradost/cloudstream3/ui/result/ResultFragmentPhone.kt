@@ -438,6 +438,17 @@ open class ResultFragmentPhone : BaseFragment<FragmentResultSwipeBinding>(
         recommendationBinding = binding.resultRecommendations
         syncBinding = binding.resultSync
 
+        // Unregister while the cast list is still attached so the window's ViewTreeObserver
+        // does not retain this fragment after view destruction.
+        binding.fragmentResult.resultCastItems.addOnAttachStateChangeListener(
+            object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) = Unit
+                override fun onViewDetachedFromWindow(v: View) {
+                    PanelsChildGestureRegionObserver.Provider.get().unregister(v)
+                }
+            }
+        )
+
         // Set up trailer player
         val ctx = context ?: return
         playerHostView = PlayerView(ctx)

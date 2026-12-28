@@ -24,14 +24,19 @@ import com.lagradost.cloudstream3.databinding.FragmentYoutubeBinding
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.ui.APIRepository
+import com.lagradost.cloudstream3.ui.home.HomeFragment.Companion.loadHomepageList
 import com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList
 import com.lagradost.cloudstream3.ui.home.ParentItemAdapter
 import com.lagradost.cloudstream3.ui.result.START_ACTION_RESUME_LATEST
 import com.lagradost.cloudstream3.ui.search.SEARCH_ACTION_LOAD
 import com.lagradost.cloudstream3.ui.search.SearchClickCallback
+import com.lagradost.cloudstream3.ui.setRecycledViewPool
+import com.lagradost.cloudstream3.ui.settings.Globals.EMULATOR
 import com.lagradost.cloudstream3.ui.settings.Globals.TV
 import com.lagradost.cloudstream3.ui.settings.Globals.isLayout
 import com.lagradost.cloudstream3.utils.AppContextUtils
+import com.lagradost.cloudstream3.utils.BackPressedCallbackHelper.attachBackPressedCallback
+import com.lagradost.cloudstream3.utils.BackPressedCallbackHelper.detachBackPressedCallback
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -42,6 +47,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 class YouTubeFragment : Fragment() {
     companion object {
         private const val YOUTUBE_LAST_SEARCH_KEY = "youtube_last_search_query"
+        private const val BACK_CALLBACK_ID = "youtube_tv_back"
         private val cachedYouTubeRows = CopyOnWriteArrayList<ExpandableHomepageList>()
         private var lastFetchTimestamp: Long = 0L
         private var loadedFromSmartTube: Boolean = false
@@ -107,14 +113,39 @@ class YouTubeFragment : Fragment() {
                     AppContextUtils.loadSearchResult(callback.card, START_ACTION_RESUME_LATEST)
                 }
             },
-            moreInfoClickCallback = { _ -> },
+            moreInfoClickCallback = { expand ->
+                activity?.loadHomepageList(expand, dismissCallback = {})
+            },
             expandCallback = null
         )
 
         binding?.youtubeMasterRecycler?.apply {
+            setRecycledViewPool(ParentItemAdapter.sharedPool)
             adapter = tubeAdapter
             setHasFixedSize(true)
             itemAnimator = null
+        }
+
+        if (isLayout(TV)) {
+            activity?.attachBackPressedCallback(BACK_CALLBACK_ID) {
+                val currentFocus = activity?.currentFocus
+                val rail = activity?.findViewById<View>(R.id.nav_rail_view)
+                var inRail = false
+                var p = currentFocus?.parent
+                while (p is View) {
+                    if (p == rail) {
+                        inRail = true
+                        break
+                    }
+                    p = p.parent
+                }
+                if (inRail) {
+                    runDefault()
+                } else {
+                    activity?.findViewById<View>(R.id.navigation_youtube)?.requestFocus()
+                        ?: runDefault()
+                }
+            }
         }
 
         suggestionAdapter = YouTubeSuggestionAdapter { suggestion ->
@@ -439,7 +470,28 @@ class YouTubeFragment : Fragment() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (isLayout(TV or EMULATOR)) {
+            activity?.findViewById<View>(R.id.nav_rail_view)?.let { rail ->
+                rail.nextFocusRightId = View.NO_ID
+                for (focusView in arrayOf(
+                    R.id.navigation_downloads,
+                    R.id.navigation_home,
+                    R.id.navigation_search,
+                    R.id.navigation_sports,
+                    R.id.navigation_youtube,
+                    R.id.navigation_library,
+                    R.id.navigation_settings,
+                )) {
+                    rail.findViewById<View>(focusView)?.nextFocusRightId = View.NO_ID
+                }
+            }
+        }
+    }
+
     override fun onDestroyView() {
+        activity?.detachBackPressedCallback(BACK_CALLBACK_ID)
         com.lagradost.cloudstream3.MainActivity.afterPluginsLoadedEvent -= onPluginsLoadedListener
         homeFetchJob?.cancel()
         suggestionJob?.cancel()

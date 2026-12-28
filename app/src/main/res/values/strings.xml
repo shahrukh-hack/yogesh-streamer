@@ -807,4 +807,6 @@
         <item quantity="other">%d downloads queued</item>
     </plurals>
     <string name="player_is_live">Live</string>
+    <string name="tunneled_playback">Tunneled playback</string>
+    <string name="tunneled_playback_desc">May reduce 4K stuttering on Android TV, though some older devices do not support it</string>
 </resources>

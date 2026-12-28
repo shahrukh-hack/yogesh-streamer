@@ -183,6 +183,13 @@
     </PreferenceCategory>
 
     <PreferenceCategory android:title="@string/pref_category_cache">
+        <SwitchPreference
+            android:icon="@drawable/ic_baseline_hd_24"
+            android:summary="@string/tunneled_playback_desc"
+            android:title="@string/tunneled_playback"
+            app:defaultValue="false"
+            app:key="@string/tunneled_playback_key" />
+
         <Preference
             android:icon="@drawable/ic_baseline_storage_24"
             android:key="@string/video_buffer_disk_key"

@@ -600,6 +600,22 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
 
     override fun onDestroyView() {
         (activity as? ComponentActivity)?.detachBackPressedCallback("HomeFragment_BackPress")
+        if (isLayout(TV or EMULATOR)) {
+            activity?.findViewById<View>(R.id.nav_rail_view)?.let { rail ->
+                rail.nextFocusRightId = View.NO_ID
+                for (focusView in arrayOf(
+                    R.id.navigation_downloads,
+                    R.id.navigation_home,
+                    R.id.navigation_search,
+                    R.id.navigation_sports,
+                    R.id.navigation_youtube,
+                    R.id.navigation_library,
+                    R.id.navigation_settings,
+                )) {
+                    rail.findViewById<View>(focusView)?.nextFocusRightId = View.NO_ID
+                }
+            }
+        }
         bottomSheetDialog?.ownHide()
         super.onDestroyView()
     }

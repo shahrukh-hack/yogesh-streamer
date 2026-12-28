@@ -12,7 +12,7 @@
         android:layout_marginStart="@dimen/navbar_width"
         android:orientation="vertical">
 
-        <!-- Live Sports TV Header -->
+        <!-- Live Hub TV Header -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -20,7 +20,7 @@
             android:paddingStart="24dp"
             android:paddingEnd="24dp"
             android:paddingTop="24dp"
-            android:paddingBottom="16dp"
+            android:paddingBottom="12dp"
             android:gravity="center_vertical">
 
             <ImageView
@@ -34,7 +34,7 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:layout_marginStart="16dp"
-                android:text="Live Sports &amp; Cricket"
+                android:text="Live Sports &amp; TV"
                 android:textColor="?attr/textColor"
                 android:textSize="26sp"
                 android:textStyle="bold" />
@@ -48,6 +48,91 @@
                 android:focusable="true"
                 app:icon="@drawable/ic_refresh" />
         </LinearLayout>
+
+        <!-- TV Inline Channel & Match Search Bar -->
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginStart="24dp"
+            android:layout_marginEnd="24dp"
+            android:layout_marginBottom="10dp"
+            android:background="@drawable/search_background">
+
+            <androidx.appcompat.widget.SearchView
+                android:id="@+id/sports_search_view"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:layout_gravity="center_vertical"
+                android:focusable="true"
+                android:nextFocusLeft="@id/nav_rail_view"
+                app:iconifiedByDefault="false"
+                app:queryHint="Search live cricket, Gujarati, news, TV channels..." />
+        </FrameLayout>
+
+        <!-- TV D-Pad Category Filter Chips -->
+        <HorizontalScrollView
+            android:id="@+id/sports_chips_scroll"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="14dp"
+            android:scrollbars="none"
+            android:fadingEdge="horizontal"
+            android:requiresFadingEdge="horizontal">
+
+            <com.google.android.material.chip.ChipGroup
+                android:id="@+id/sports_chip_group"
+                style="@style/ChipParent"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:paddingStart="24dp"
+                android:paddingEnd="24dp"
+                app:selectionRequired="true"
+                app:singleLine="true"
+                app:singleSelection="true">
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chip_live_sports"
+                    style="@style/ChipFilled"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:checked="true"
+                    android:focusable="true"
+                    android:nextFocusLeft="@id/nav_rail_view"
+                    android:text="🏏 Sports" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chip_live_indian_tv"
+                    style="@style/ChipFilled"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:focusable="true"
+                    android:text="📺 Indian TV (Global)" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chip_live_gujarati"
+                    style="@style/ChipFilled"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:focusable="true"
+                    android:text="🦁 Gujarati" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chip_live_jiotv"
+                    style="@style/ChipFilled"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:focusable="true"
+                    android:text="🇮🇳 JioTV (India)" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chip_live_all"
+                    style="@style/ChipFilled"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:focusable="true"
+                    android:text="🌐 All Live" />
+            </com.google.android.material.chip.ChipGroup>
+        </HorizontalScrollView>
 
         <!-- Loading Indicator -->
         <ProgressBar
@@ -69,24 +154,26 @@
             android:visibility="gone">
 
             <TextView
+                android:id="@+id/sports_empty_title"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="No Live Matches Currently Streaming"
+                android:text="No Live Channels Found"
                 android:textColor="?attr/textColor"
                 android:textSize="22sp"
                 android:textStyle="bold" />
 
             <TextView
+                android:id="@+id/sports_empty_desc"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="12dp"
                 android:gravity="center"
-                android:text="Live sports channels and cricket feeds from Cricify, SKTech, JioTV and PublicSports will show up here automatically during live events."
+                android:text="Try switching category chips (Sports, Indian TV, Gujarati, JioTV) or press Refresh."
                 android:textColor="?attr/textColor"
                 android:textSize="16sp" />
         </LinearLayout>
 
-        <!-- Recycler View for Sports Content -->
+        <!-- Recycler View for Live Content -->
         <androidx.recyclerview.widget.RecyclerView
             android:id="@+id/sports_master_recycler"
             android:layout_width="match_parent"
@@ -98,4 +185,3 @@
             tools:listitem="@layout/homepage_parent" />
     </LinearLayout>
 </FrameLayout>
-

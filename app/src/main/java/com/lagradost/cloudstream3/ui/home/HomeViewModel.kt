@@ -527,25 +527,32 @@ class HomeViewModel : ViewModel() {
                 ?: getApiFromNameNull("Castle TV (Use VLC)")
                 ?: getApiFromNameNull("CastleTvProvider")
                 ?: apis.firstOrNull { it.name.contains("Castle", ignoreCase = true) }
+                ?: apis.firstOrNull { it.name.contains("CineStream", ignoreCase = true) }
+                ?: apis.firstOrNull { it.name.contains("StreamPlay", ignoreCase = true) }
+                ?: apis.firstOrNull { it.name.contains("AllOtt", ignoreCase = true) }
             if (preferredApiName == noneApi.name && fromUI) {
                 DataStoreHelper.currentHomePage = noneApi.name
                 loadAndCancel(noneApi)
             } else if (preferredApiName == randomApi.name || preferredApiName == null || api == null || preferredApiName == noneApi.name) {
                 // Automatically find and load the best available Movie/Series provider with a homepage
-                val isAnimeApi = { api: MainAPI -> 
-                    val lower = api.name.lowercase()
-                    lower.contains("anime") || lower.contains("zoro") || lower.contains("gogo") || lower.contains("pahe") || (api.supportedTypes.contains(TvType.Anime) && !api.supportedTypes.contains(TvType.Movie))
+                val isNonCinemaApi = { candidate: MainAPI ->
+                    val lower = candidate.name.lowercase()
+                    lower.contains("anime") || lower.contains("zoro") || lower.contains("gogo") ||
+                        lower.contains("pahe") || lower.contains("youtube") || lower.contains("smarttube") ||
+                        lower.contains("indian live tv") || lower.contains("jiotv") ||
+                        (candidate.supportedTypes.contains(TvType.Anime) && !candidate.supportedTypes.contains(TvType.Movie)) ||
+                        (candidate.supportedTypes.contains(TvType.Live) && !candidate.supportedTypes.contains(TvType.Movie))
                 }
                 val validAPIs = (context?.filterProviderByPreferredMedia() ?: apis)
-                    .filter { it.hasMainPage && it.name != noneApi.name && !isAnimeApi(it) }
+                    .filter { it.hasMainPage && it.name != noneApi.name && !isNonCinemaApi(it) }
                     .ifEmpty { (context?.filterProviderByPreferredMedia() ?: apis).filter { it.hasMainPage && it.name != noneApi.name } }
 
                 if (validAPIs.isNotEmpty()) {
-                    val priorityList = listOf(
-                        "Castle TV (Use VLC)", "CastleTvProvider", "CastleTV", "Castle TV", "Castle Play", "Castle", "MovieBox", "MovieBoxProviderIN"
+                    val priorityKeywords = listOf(
+                        "castle", "cinestream", "streamplay", "allott", "moviebox", "bollyflix", "hdhub"
                     )
-                    val selected = validAPIs.firstOrNull { candidate ->
-                        priorityList.any { candidate.name.equals(it, ignoreCase = true) } || candidate.name.contains("Castle", ignoreCase = true)
+                    val selected = priorityKeywords.firstNotNullOfOrNull { kw ->
+                        validAPIs.firstOrNull { it.name.contains(kw, ignoreCase = true) }
                     } ?: validAPIs.first()
                     loadAndCancel(selected)
                     if (fromUI) DataStoreHelper.currentHomePage = selected.name

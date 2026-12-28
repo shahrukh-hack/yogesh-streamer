@@ -461,9 +461,6 @@ private class Mp4PreviewGenerator(override var params: ImageParams) : IPreviewGe
         }
     }
 
-    // also check out https://github.com/wseemann/FFmpegMediaMetadataRetriever
-    private val retriever: MediaMetadataRetriever = MediaMetadataRetriever()
-
     private fun clear(keepCache: Boolean) {
         if (keepCache) return
         synchronized(images) {
@@ -483,8 +480,14 @@ private class Mp4PreviewGenerator(override var params: ImageParams) : IPreviewGe
         currentJob = ioSafe {
             Log.i(TAG, "Loading with url = $url headers = $headers")
             clear(true)
-            retriever.setDataSource(url, headers)
-            start(this)
+            // Created on IO thread so slow/unresponsive hosts cannot block the main thread via binder
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(url, headers)
+                start(this, retriever)
+            } finally {
+                retriever.release()
+            }
         }
     }
 
@@ -493,8 +496,13 @@ private class Mp4PreviewGenerator(override var params: ImageParams) : IPreviewGe
         currentJob = ioSafe {
             Log.i(TAG, "Loading with uri = $uri")
             clear(keepCache)
-            retriever.setDataSource(context, uri)
-            start(this)
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(context, uri)
+                start(this, retriever)
+            } finally {
+                retriever.release()
+            }
         }
     }
 
@@ -507,7 +515,7 @@ private class Mp4PreviewGenerator(override var params: ImageParams) : IPreviewGe
 
     @Throws
     @WorkerThread
-    private fun start(scope: CoroutineScope) {
+    private fun start(scope: CoroutineScope, retriever: MediaMetadataRetriever) {
         Log.i(TAG, "Started loading preview")
 
         val durationMs =

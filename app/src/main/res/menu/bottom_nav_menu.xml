@@ -7,7 +7,7 @@
         <item
             android:id="@+id/navigation_sports"
             android:icon="@drawable/ic_baseline_sports_24"
-            android:title="Sports" />
+            android:title="Live" />
         <item
             android:id="@+id/navigation_youtube"
             android:icon="@drawable/ic_youtube_badge"

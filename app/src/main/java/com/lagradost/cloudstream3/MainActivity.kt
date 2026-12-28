@@ -1425,6 +1425,8 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
                     )
                 } else {
                     ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(this@MainActivity)
+                    PluginManager.loadedOnlinePlugins = true
+                    afterPluginsLoadedEvent.invoke(false)
                 }
 
                 // Auto-download disabled - users install plugins on-demand only
@@ -1684,6 +1686,7 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
 
         ioSafe {
             initAll()
+            LiveIndianTvProvider.ensureRegistered()
             // No duplicates (which can happen by registerMainAPI)
             apis = allProviders.distinctBy { it }
         }
