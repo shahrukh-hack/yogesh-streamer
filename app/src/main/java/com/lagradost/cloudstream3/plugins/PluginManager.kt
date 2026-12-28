@@ -996,11 +996,21 @@ object PluginManager {
 
             return if (loadPlugin) {
                 unloadPlugin(file.absolutePath)
-                loadPlugin(
+                // Also unload any pre-bundled copy of the same plugin to avoid duplicate provider conflicts
+                val bundledFile = File(File(activity.filesDir, "bundled_plugins"), "$internalName.cs3")
+                if (bundledFile.absolutePath != file.absolutePath && plugins.containsKey(bundledFile.absolutePath)) {
+                    unloadPlugin(bundledFile.absolutePath)
+                }
+                val loaded = loadPlugin(
                     activity,
                     newFile,
                     data
                 )
+                if (!loaded) {
+                    // File downloaded cleanly to disk; persist metadata so it loads on restart
+                    setPluginData(data)
+                }
+                loaded
             } else {
                 setPluginData(data)
                 true

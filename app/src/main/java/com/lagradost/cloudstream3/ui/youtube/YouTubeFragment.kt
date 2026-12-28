@@ -44,6 +44,7 @@ class YouTubeFragment : Fragment() {
         private const val YOUTUBE_LAST_SEARCH_KEY = "youtube_last_search_query"
         private val cachedYouTubeRows = CopyOnWriteArrayList<ExpandableHomepageList>()
         private var lastFetchTimestamp: Long = 0L
+        private var loadedFromSmartTube: Boolean = false
         private const val CACHE_EXPIRY_MS = 10 * 60 * 1000L // 10 minutes
     }
 
@@ -217,6 +218,7 @@ class YouTubeFragment : Fragment() {
             searchWithChip("Hindi Standup Comedy")
         }
 
+        com.lagradost.cloudstream3.MainActivity.afterPluginsLoadedEvent += onPluginsLoadedListener
         showCachedOrLoadHome()
     }
 
@@ -245,6 +247,20 @@ class YouTubeFragment : Fragment() {
         binding?.youtubeSearchView?.setQuery(query, false)
         binding?.youtubeSearchView?.clearFocus()
         searchYouTube(query)
+    }
+
+    private val onPluginsLoadedListener: (Boolean) -> Unit = {
+        activity?.runOnUiThread {
+            if (!isAdded || binding == null) return@runOnUiThread
+            val hasSmartTube = getSmartTubeProvider() != null
+            if (hasSmartTube && !loadedFromSmartTube) {
+                loadYouTubeContent(forceRefresh = true)
+            }
+        }
+    }
+
+    private fun getSmartTubeProvider() = APIHolder.allProviders.firstOrNull {
+        it.name.contains("SmartTube", ignoreCase = true)
     }
 
     private fun getNativeYouTubeProvider(): YouTubeProvider {
@@ -285,17 +301,16 @@ class YouTubeFragment : Fragment() {
 
         homeFetchJob = viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val nativeProvider = getNativeYouTubeProvider()
-                val ytProvider = APIHolder.allProviders.firstOrNull {
-                    it.name.contains("SmartTube", ignoreCase = true)
-                } ?: nativeProvider
+                val smartTube = getSmartTubeProvider()
+                val ytProvider = smartTube ?: getNativeYouTubeProvider()
 
                 val rows = mutableListOf<ExpandableHomepageList>()
 
                 val lastSearch = getKey<String>(YOUTUBE_LAST_SEARCH_KEY)
                 if (!lastSearch.isNullOrBlank()) {
                     try {
-                        val suggestedResults = nativeProvider.search(lastSearch).take(15)
+                        val suggestedResults = (smartTube?.search(lastSearch)?.takeIf { it.isNotEmpty() }
+                            ?: getNativeYouTubeProvider().search(lastSearch)).take(15)
                         if (suggestedResults.isNotEmpty()) {
                             rows.add(
                                 ExpandableHomepageList(
@@ -338,6 +353,7 @@ class YouTubeFragment : Fragment() {
                 }
 
                 if (rows.isNotEmpty()) {
+                    loadedFromSmartTube = smartTube != null
                     cachedYouTubeRows.clear()
                     cachedYouTubeRows.addAll(rows)
                     lastFetchTimestamp = System.currentTimeMillis()
@@ -371,18 +387,17 @@ class YouTubeFragment : Fragment() {
 
         searchJob = viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
             try {
-                // Use upgraded native YouTubeProvider (structured ytInitialData parser) first for accurate results
-                val nativeProvider = getNativeYouTubeProvider()
-                var results = nativeProvider.search(query)
+                // Use SmartTube plugin directly first; fall back to native YouTubeProvider only if unavailable/empty
+                val smartTube = getSmartTubeProvider()
+                var results = try {
+                    smartTube?.search(query).orEmpty()
+                } catch (e: Exception) {
+                    logError(e)
+                    emptyList()
+                }
 
-                // Fallback to SmartTube plugin if native search returns empty
                 if (results.isEmpty()) {
-                    val smartTube = APIHolder.allProviders.firstOrNull {
-                        it.name.contains("SmartTube", ignoreCase = true)
-                    }
-                    if (smartTube != null) {
-                        results = smartTube.search(query).orEmpty()
-                    }
+                    results = getNativeYouTubeProvider().search(query)
                 }
 
                 val rows = if (results.isNotEmpty()) {
@@ -425,6 +440,7 @@ class YouTubeFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        com.lagradost.cloudstream3.MainActivity.afterPluginsLoadedEvent -= onPluginsLoadedListener
         homeFetchJob?.cancel()
         suggestionJob?.cancel()
         searchJob?.cancel()

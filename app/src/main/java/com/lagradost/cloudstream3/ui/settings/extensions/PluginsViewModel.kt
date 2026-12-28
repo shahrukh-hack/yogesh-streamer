@@ -63,12 +63,23 @@ class PluginsViewModel : ViewModel() {
         private val repositoryCache: MutableMap<String, List<PluginWrapper>> = mutableMapOf()
         const val TAG = "PLG"
 
+        private fun getBundledPluginFile(
+            context: Context,
+            pluginName: String,
+            repositoryUrl: String
+        ): File? {
+            if (!repositoryUrl.contains("yogesh-streamer-plugins", ignoreCase = true)) return null
+            val bundled = File(File(context.filesDir, "bundled_plugins"), "$pluginName.cs3")
+            return bundled.takeIf { it.exists() && it.length() > 0L }
+        }
+
         private fun isDownloaded(
             context: Context,
             pluginName: String,
             repositoryUrl: String
         ): Boolean {
-            return getPluginPath(context, pluginName, repositoryUrl).exists()
+            return getPluginPath(context, pluginName, repositoryUrl).exists() ||
+                getBundledPluginFile(context, pluginName, repositoryUrl) != null
         }
 
         private suspend fun getPlugins(
@@ -170,30 +181,43 @@ class PluginsViewModel : ViewModel() {
             pluginWrapper.plugin.internalName,
             pluginWrapper.repositoryData.url
         )
+        val bundledFile = if (isLocal) null else getBundledPluginFile(
+            activity,
+            pluginWrapper.plugin.internalName,
+            pluginWrapper.repositoryData.url
+        )
+        val existingFile = file.takeIf { it.exists() } ?: bundledFile
 
-        val (success, message) = if (file.exists()) {
-            PluginManager.deletePlugin(file) to R.string.plugin_deleted
+        val (success, message, shouldRefresh) = if (existingFile != null) {
+            val deleted = PluginManager.deletePlugin(existingFile)
+            Triple(deleted, R.string.plugin_deleted, deleted)
         } else {
             val isEnabled = pluginWrapper.plugin.status != PROVIDER_STATUS_DOWN
-            val message = if (isEnabled) R.string.plugin_loaded else R.string.plugin_downloaded
-            PluginManager.downloadPlugin(
+            val loadedMsg = if (isEnabled) R.string.plugin_loaded else R.string.plugin_downloaded
+            val ok = PluginManager.downloadPlugin(
                 activity,
                 metadata.url,
                 metadata.fileHash,
                 metadata.internalName,
                 repositoryData.url,
                 isEnabled
-            ) to message
+            )
+            val downloadedOnDisk = file.exists() && file.length() > 0L
+            when {
+                ok -> Triple(true, loadedMsg, true)
+                downloadedOnDisk -> Triple(true, R.string.plugin_downloaded, true)
+                else -> Triple(false, R.string.download_failed, false)
+            }
         }
 
         runOnMainThread {
             if (success)
                 showToast(message, Toast.LENGTH_SHORT)
             else
-                showToast(R.string.error, Toast.LENGTH_SHORT)
+                showToast(message, Toast.LENGTH_SHORT)
         }
 
-        if (success)
+        if (shouldRefresh)
             if (isLocal)
                 updatePluginListLocal()
             else
