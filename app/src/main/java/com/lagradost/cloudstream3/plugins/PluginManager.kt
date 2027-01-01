@@ -287,10 +287,16 @@ object PluginManager {
                     currentOnline.add(data)
                     changed = true
                 } else {
-                    val updated = data.copy(
-                        filePath = targetFile.absolutePath,
-                        version = maxOf(data.version, assetVersion)
-                    )
+                    val existingFile = File(data.filePath)
+                    val shouldUseBundled = !existingFile.exists() || existingFile.length() == 0L || assetVersion >= data.version
+                    val updated = if (shouldUseBundled) {
+                        data.copy(
+                            filePath = targetFile.absolutePath,
+                            version = maxOf(data.version, assetVersion)
+                        )
+                    } else {
+                        data
+                    }
                     if (updated != data) {
                         currentOnline[currentOnline.indexOf(data)] = updated
                         data = updated
@@ -322,18 +328,20 @@ object PluginManager {
                     logError(e)
                 }
             }
-            val castleData = getPluginsOnline().firstOrNull { 
-                it.internalName.contains("Castle", ignoreCase = true) 
+            val castleData = getPluginsOnline().firstOrNull {
+                it.internalName.contains("Castle", ignoreCase = true)
             } ?: PluginData(
                 internalName = "CastleTvProvider",
                 url = "https://raw.githubusercontent.com/shahrukh-hack/yogesh-streamer-plugins/builds/CastleTvProvider.cs3",
                 isOnline = true,
                 filePath = targetFile.absolutePath,
-                version = 40
+                version = 54
             )
-            val finalData = castleData.copy(filePath = targetFile.absolutePath)
-            if (targetFile.exists() && targetFile.length() > 0L) {
-                loadPlugin(context, targetFile, finalData)
+            val savedFile = File(castleData.filePath)
+            val fileToLoad = if (savedFile.exists() && savedFile.length() > 0L) savedFile else targetFile
+            val finalData = castleData.copy(filePath = fileToLoad.absolutePath)
+            if (fileToLoad.exists() && fileToLoad.length() > 0L) {
+                loadPlugin(context, fileToLoad, finalData)
             } else false
         } catch (t: Throwable) {
             logError(t)
